@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 IMAGE = "mstorsjo/llvm-mingw@sha256:2fc94d9f1dcaec79bbbaf90b382be558f5577a9d89b6317bc49082301b41c3d0"
 ARCHES = {"x64": ("x86_64", 0x8664), "x86": ("i686", 0x14C), "arm64": ("aarch64", 0xAA64)}
-LIBS = {"F05": ["-ladvapi32"], "F07": ["-lws2_32"], "F15": ["-luser32", "-lgdi32"]}
+LIBS = {"F05": ["-ladvapi32"], "F07": ["-lws2_32"], "F25": ["-lws2_32"], "F15": ["-luser32", "-lgdi32"]}
 FLAGS = [
     "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector", "-ffile-prefix-map=/src=.",
     "-nostdlib", "-Wl,--no-insert-timestamp", "-Wl,--subsystem,console",

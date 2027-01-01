@@ -87,7 +87,7 @@ def test_attack_mapping_has_evidence(analyzed):
 @pytest.mark.case("T30-09", "L3")
 def test_absent_api_events_are_unknown(analyzed):
     _, r = analyzed("F10", "no_api")
-    got = {m.rule: m.status for m in r.matches}
+    got = {m.rule: m.status for m in r.matches if m.rule.startswith("fixture_")}
     assert got == {"fixture_marker_mutex": "unknown", "fixture_directory_listing": "match",
                    "fixture_absent_marker": "unknown", "fixture_registry_marker": "no_match",
                    "fixture_marker_deleted": "no_match"}  # fmt: skip
@@ -99,7 +99,8 @@ def test_incomplete_replay_is_partial(analyzed):
     job, r = analyzed("F10", "incomplete")
     assert job.state is JobState.partial and r.coverage["replay"]["complete"] is False
     assert r.coverage["replay"]["missing_seq"] == [1, 2] and r.coverage["replay"]["malformed"] == 1
-    assert {m.status for m in r.matches} == {"partial"}
+    assert {m.status for m in r.matches} == {"partial", "unknown"}
+    assert {m.status for m in r.matches if m.rule.startswith("fixture_")} == {"partial"}
     assert all(e.origin == "fixture_replay" and e.observed_or_inferred == "synthetic" for e in r.behavior)
 
 

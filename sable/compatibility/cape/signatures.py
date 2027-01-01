@@ -13,7 +13,7 @@ from typing import Literal
 
 from ...core.models import AttackMapping, Basis, Event, RuleMatch
 
-Kind = Literal["direct_api", "direct_nt", "runner"]
+Kind = Literal["direct_api", "direct_nt", "runner", "memory"]
 
 
 @dataclass
@@ -53,8 +53,113 @@ class Signature:
     """根拠にする呼出しの名前。実測で記録の対象外なら unknown とする。"""
 
 
-# 移植可能と確認したルールだけを登録する。今はfixture専用の契約確認用のみ。
-ALLOWLIST: tuple[Signature, ...] = (
+MANY_FILES = 20
+
+
+def _text(e: Event, key: str) -> str:
+    return str(e.parameters.get(key, "")).removeprefix("\\??\\").lower()
+
+
+def _done(c: Context, *operations: str, category: str = "file") -> list[Event]:
+    """成功した操作だけ。"""
+    return [e for e in c.events if e.category == category and represents(e) == "direct_nt" and e.outcome == "success"
+            and e.parameters.get("operation") in operations]  # fmt: skip
+
+
+def _hit(c: Context, found: list[Event]) -> bool:
+    c.hits += found
+    return bool(found)
+
+
+def _sets(path: str, value: str) -> Callable[[Context], bool]:
+    """レジストリの値の設定。pathはキーの末尾、valueは値の名前。"""
+
+    def run(c: Context) -> bool:
+        found = _done(c, "set_value", category="registry")
+        return _hit(
+            c, [e for e in found if re.search(path, _text(e, "path")) and re.fullmatch(value, _text(e, "value"))]
+        )
+
+    return run
+
+
+def _writes(path: str) -> Callable[[Context], bool]:
+    def run(c: Context) -> bool:
+        found = _done(c, "write", "rename")
+        return _hit(
+            c, [e for e in found if re.search(path, _text(e, "target" if "target" in e.parameters else "path"))]
+        )
+
+    return run
+
+
+def _starts(names: str) -> Callable[[Context], bool]:
+    return lambda c: _hit(c, [e for e in _done(c, "create", category="process")
+                              if re.fullmatch(names, _text(e, "path").rsplit("\\", 1)[-1])])  # fmt: skip
+
+
+def _deletes_itself(c: Context) -> bool:
+    images = {_text(e, "path") for e in c.events if e.action == "process_start"}
+    return _hit(c, [e for e in _done(c, "delete") if _text(e, "path") in images])
+
+
+def _runs_what_it_wrote(c: Context) -> bool:
+    written: dict[str, Event] = {}
+    found: list[Event] = []
+    for e in sorted(c.events, key=lambda e: e.monotonic_ns or 0):
+        if e in _done(Context([e], c.available, c.incomplete), "write"):
+            written.setdefault(_text(e, "path"), e)
+        elif e.category == "process" and e.parameters.get("operation") == "create" and e.outcome == "success":
+            if source := written.get(_text(e, "path")):
+                found += [source, e]
+    return _hit(c, found)
+
+
+def _changes_many_files(c: Context) -> bool:
+    """自分で作ったものを除き、多数のファイルの名前を変えるか消す。"""
+    own = {_text(e, "path") for e in _done(c, "create")}
+    found = {_text(e, "path"): e for e in _done(c, "rename", "delete") if _text(e, "path") not in own}
+    return len(found) >= MANY_FILES and _hit(c, list(found.values()))
+
+
+def _makes_code(c: Context) -> bool:
+    found = [e for e in c.events if e.category == "memory" and not e.parameters.get("image")]
+    return _hit(c, [e for e in found if e.parameters.get("when") in ("made_executable", "freed")])
+
+
+def _nt(name: str, description: str, ttps: tuple[str, ...], run: Callable[[Context], bool], *calls: str) -> Signature:
+    return Signature(name, description, frozenset({"direct_nt"}), ttps, run, frozenset(calls))
+
+
+# 投入された検体向け。CAPEの分類を参考に、記録している呼出しだけを根拠にして新しく書いたもの。悪性の判定ではない。
+BEHAVIOR: tuple[Signature, ...] = (
+    _nt("persistence_autorun", "ログオン時に自動で起動する設定を書き込んだ", ("T1547.001",),
+        _sets(r"\\currentversion\\(run|runonce|runservices|policies\\explorer\\run)$", r".*"), "NtSetValueKey"),
+    _nt("persistence_winlogon", "ログオン処理が起動するプログラムを変えた", ("T1547.004",),
+        _sets(r"\\windows nt\\currentversion\\winlogon$", r"shell|userinit|taskman"), "NtSetValueKey"),
+    _nt("persistence_service", "サービスが起動するプログラムを設定した", ("T1543.003",),
+        _sets(r"\\services\\[^\\]+(\\parameters)?$", r"imagepath|servicedll"), "NtSetValueKey"),
+    _nt("persistence_startup_folder", "スタートアップフォルダーに書き込んだ", ("T1547.001",),
+        _writes(r"\\start menu\\programs\\startup\\[^\\]+$"), "NtWriteFile"),
+    _nt("disables_defender", "Windows Defenderを無効にする設定を書き込んだ", ("T1562.001",),
+        _sets(r"\\windows defender(\\.*)?$", r"disable.*"), "NtSetValueKey"),
+    _nt("modifies_hosts_file", "名前解決に使うhostsファイルを書き換えた", ("T1565.001",),
+        _writes(r"\\system32\\drivers\\etc\\hosts$"), "NtWriteFile"),
+    _nt("deletes_itself", "自分の実行ファイルを消した", ("T1070.004",), _deletes_itself, "NtSetInformationFile"),
+    _nt("runs_what_it_wrote", "書き込んだファイルをプログラムとして起動した", (), _runs_what_it_wrote,
+        "NtWriteFile", "NtCreateUserProcess"),
+    _nt("runs_command_interpreter", "コマンドやスクリプトの実行環境を起動した", ("T1059",),
+        _starts(r"(cmd|powershell|pwsh|wscript|cscript)\.exe"), "NtCreateUserProcess"),
+    _nt("runs_proxy_binary", "ほかのコードを代わりに実行できるWindows付属の道具を起動した", ("T1218",),
+        _starts(r"(mshta|rundll32|regsvr32|msiexec|installutil|regasm|regsvcs|msbuild)\.exe"), "NtCreateUserProcess"),
+    _nt("changes_many_files", f"元からあった{MANY_FILES}件以上のファイルの名前を変えるか消した", ("T1486",),
+        _changes_many_files, "NtSetInformationFile"),
+    Signature("makes_written_memory_executable", "書き込んだ内容を実行可能に変えた。展開したコードの可能性がある",
+              frozenset({"memory"}), ("T1027.002",), _makes_code),
+)  # fmt: skip
+
+# 契約の確認に使う、fixture専用のルール。
+FIXTURE: tuple[Signature, ...] = (
     Signature(
         "fixture_marker_mutex", "架空のmutexを作成", frozenset({"direct_api"}), ("T1480.002",),
         lambda c: c.check("direct_api", "CreateMutexW", name=r"FIXTURE_MARKER_MUTEX"),
@@ -80,6 +185,8 @@ ALLOWLIST: tuple[Signature, ...] = (
         frozenset({"NtSetInformationFile"}),
     ),
 )  # fmt: skip
+
+ALLOWLIST = BEHAVIOR + FIXTURE
 
 
 def evaluate(

@@ -159,7 +159,7 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
                         started, ready = True, time.monotonic()
                         vm_start_ms = int((ready - begin) * 1000)
                         # ゲスト側の上限が先に働き、途中までの記録を送る猶予を残す
-                        deadline = time.monotonic() + limits.wall_timeout_seconds + 5
+                        deadline = time.monotonic() + limits.wall_timeout_seconds + 8
                     elif kind is Kind.EXIT:
                         if len(payload) != 8:
                             raise ProtocolError("終了通知の長さが不正")

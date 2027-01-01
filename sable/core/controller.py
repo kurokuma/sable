@@ -252,10 +252,11 @@ class Controller:
         if execution is None:
             check_cancel()
         else:
-            pipeline.observe(jid, execution, found)
+            pipeline.observe(jid, execution, found, sample.network)
             pipeline.dropped(jid, sample.sha256, execution, limits.max_artifacts, found)
             pipeline.screens(jid, execution, found)
             pipeline.memories(jid, execution, found)
+            pipeline.signatures(found)
             pipeline.debugger(job.points, found)
             if isinstance(sample, Uploaded):
                 pipeline.not_synthetic(found, stored=False)

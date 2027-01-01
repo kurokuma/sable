@@ -31,7 +31,8 @@ CALLS = {
 }  # fmt: skip
 NOT_SYSCALLS = frozenset({"ProcessStart", "DebugPointSet", "DebugPoint"})
 """システムコールではなく、ランタイムが自分で残す記録。"""
-AFD = {0: "bind", 1: "connect", 5: "receive", 6: "receive_from", 7: "send", 8: "send_to", 49: "connect"}
+AFD = {0: "bind", 1: "connect", 5: "receive", 6: "receive_from", 7: "send", 8: "send_to", 49: "connect",
+       51: "receive_from", 52: "send_to"}  # fmt: skip
 OPENED = {0: "supersede", 1: "open", 2: "create", 3: "overwrite"}  # IO_STATUS_BLOCK.Information
 STRINGS = ("path", "value", "command", "target", "address", "point", "caller", "arg1", "arg2", "arg3", "arg4")
 NUMBERS = ("size", "moved", "socket", "type", "child", "code", "access", "end", "limited")
@@ -96,6 +97,35 @@ def _event(row: dict[str, Any], start: int, size: int) -> dict[str, Any]:
     return out
 
 
+def _image(e: dict[str, Any]) -> str:
+    return str(e["parameters"].get("path", "")).removeprefix("\\??\\").lower()
+
+
+def background(events: list[dict[str, Any]]) -> set[int]:
+    """検体が起動したのではない、Windows付属のプロセス。名前解決などをきっかけに、実行部品がサービスとして起動する。
+
+    検体から起動をたどれるもの、Windowsのフォルダーの外にあるもの、検体が書き換えたファイルから始まったものは含めない。
+    """
+    starts = {e["pid"]: _image(e) for e in reversed(events) if e["call"] == "ProcessStart"}
+    first = next((e["pid"] for e in events if e["call"] == "ProcessStart"), None)
+    children: dict[int, set[int]] = {}
+    for e in events:
+        if e["call"] == "NtCreateUserProcess" and "child" in e["parameters"]:
+            children.setdefault(e["pid"], set()).add(e["parameters"]["child"])
+    written = {(e["pid"], _image(e)) for e in events
+               if e["category"] == "file" and e["parameters"]["operation"] == "write"}  # fmt: skip
+    mine: set[int] = set()
+    queue = [p for p, image in starts.items() if p == first or not image.startswith("c:\\windows\\")]
+    while queue:
+        pid = queue.pop()
+        if pid in mine:
+            continue
+        mine.add(pid)
+        queue += children.get(pid, ())
+        queue += [p for p, image in starts.items() if (pid, image) in written]
+    return set(starts) - mine
+
+
 def _calls(data: bytes) -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     numbers: dict[int, set[int]] = {}
@@ -113,13 +143,22 @@ def _calls(data: bytes) -> dict[str, Any]:
         seen = numbers.setdefault(event["pid"], set())
         repeated += number in seen
         seen.add(number)
-        if len(events) < MAX_EVENTS:
-            events.append(event)
+        events.append(event)
+    events.sort(key=lambda e: e["ns"])
+    others = background(events)
+    shown: list[dict[str, Any]] = []
+    hidden = 0
+    for e in events:
+        e["background"] = e["pid"] in others
+        if e["background"] and e["category"] not in ("process", "network"):
+            hidden += 1
+        elif len(shown) < MAX_EVENTS:
+            shown.append(e)
         else:
             omitted += 1
     missing = sum(max(n) + 1 - len(n) for n in numbers.values())
-    return {"events": sorted(events, key=lambda e: e["ns"]), "malformed": malformed, "missing": missing,
-            "omitted": omitted, "repeated": repeated}  # fmt: skip
+    return {"events": shown, "malformed": malformed, "missing": missing, "omitted": omitted, "repeated": repeated,
+            "background": {"processes": sorted(others), "events_not_shown": hidden}}  # fmt: skip
 
 
 def _packet(frame: bytes) -> tuple[str, str, int, str, int, bytes, int] | None:

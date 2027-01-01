@@ -58,6 +58,7 @@ DISK = struct.Struct("<8sIIII")
 ENTRY = struct.Struct("<32sII")
 DISK_MAGIC = b"SABLEFX1"
 FLAG_MOCK_NETWORK = 1
+FLAG_SIMULATED_NETWORK = 2
 # 観測できる公開関数。ゲストへは名前や番地ではなく、この並びの番号だけを渡す。init.c の POINTS と一致させる。
 POINTS = ("sable_point_begin", "sable_point_value", "sable_point_end")
 POINT_SHIFT = 8

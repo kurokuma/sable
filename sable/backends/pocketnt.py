@@ -23,7 +23,7 @@ ARCHIVE_SHA256 = {
     "arm64": "ac17386b69286150810ba31409add62defe16c492defdce6eaba96eb101d3a04",
 }
 # runtime/patch の内容。変更したら tests/unit/test_runtime_patch.py が正しい値を示す
-OBSERVER_SHA256 = "9aacf35877e1b6c96c5906908ecd2e60460e8727d8230f8d02479462051763bb"
+OBSERVER_SHA256 = "adfb136c9cf287517de5ea8d21e7d4e480baf5cf882807052d8164c863df26ba"
 RESERVE = 512 << 20
 
 
@@ -95,7 +95,9 @@ class PocketNT:
         guest: GuestFiles = load_guest(self.guest_dir)
         base, _ = load_base(self.base_dir)
         files = [(r.guest_name, r.read()) for r in [sample, *companions]]
-        flags = protocol.FLAG_MOCK_NETWORK if sample.mock_network else 0
+        flags = {"none": 0, "mock": protocol.FLAG_MOCK_NETWORK, "simulated": protocol.FLAG_SIMULATED_NETWORK}[
+            sample.network
+        ]
         if not set(points) <= set(sample.points):
             raise ImageError("fixtureに登録されていない観測点")
         flags |= protocol.point_flags(points)

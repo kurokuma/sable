@@ -274,3 +274,23 @@ fixtures:
     limits: {wall_timeout_seconds: 40, max_artifacts: 64}
     expected:
       cleanup: vm_destroyed
+  - fixture_id: F25
+    name: simulated_name
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F25_simulated_name/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 30}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F25_OK\r\n"
+      cleanup: vm_destroyed
+  - fixture_id: F26
+    name: outliving_child
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F26_outliving_child/main.c, src/F08_data_transform/data.h]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 8}
+    expected:
+      cleanup: vm_destroyed

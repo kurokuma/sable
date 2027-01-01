@@ -9,7 +9,9 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/if_ether.h>
+#include <linux/if_link.h>
 #include <linux/if_packet.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
@@ -48,7 +50,7 @@ static void off(void) {
 
 // 種類ごとの上限。一つの種類を溢れさせても、ほかの記録を押し出せない。合計はホスト側の上限（models.py）より小さくする。
 static const uint32_t ROOM[KINDS] = {[OUT] = 1 << 20, [ERR] = 1 << 20, [TRACE] = 4 << 20, [EVENTS] = 10 << 20, [PCAP] = 4 << 20,
-                                     [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 5 << 20};
+                                     [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 9 << 20};
 static int unlimited;  // 上限を試す自己診断だけ
 
 static void send_frame(uint8_t kind, const void *data, uint32_t size) {
@@ -174,6 +176,209 @@ static void mock_service(void) {
         close(c);
     }
     _exit(0);
+}
+
+static int64_t now_ms(void);
+
+// ---- 模擬の通信相手。VMにNICはなく、すべての宛先をこのloopbackで受ける。受信内容は解釈せず、固定文だけを返す。----
+enum { NAMES = 256, CONNECTIONS = 64 };
+static const uint16_t PORTS[] = {21, 25, 80, 443, 587, 1337, 4443, 4444, 5555, 6606, 6666, 7707, 7777, 8000, 8080, 8081, 8443, 8808, 8888, 9999};
+enum { PORT_COUNT = sizeof PORTS / sizeof *PORTS };
+
+static void attribute(struct nlmsghdr *n, unsigned short type, const void *data, unsigned short size) {
+    struct rtattr *a = (struct rtattr *)((char *)n + NLMSG_ALIGN(n->nlmsg_len));
+    a->rta_type = type, a->rta_len = (unsigned short)RTA_LENGTH(size);
+    memcpy(RTA_DATA(a), data, size);
+    n->nlmsg_len = (uint32_t)(NLMSG_ALIGN(n->nlmsg_len) + RTA_ALIGN(a->rta_len));
+}
+
+static void ask_kernel(struct nlmsghdr *n, const char *what) {
+    struct {
+        struct nlmsghdr n;
+        struct nlmsgerr e;
+        char rest[512];
+    } reply;
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    n->nlmsg_flags |= NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+    need(s >= 0 && send(s, n, n->nlmsg_len, 0) == (ssize_t)n->nlmsg_len && recv(s, &reply, sizeof reply, 0) > 0, what);
+    errno = reply.n.nlmsg_type == NLMSG_ERROR ? -reply.e.error : EPROTO;
+    need(!errno || errno == EEXIST, what);
+    close(s);
+}
+
+static void route(unsigned char type, unsigned char table, const char *device, const char *gateway, const char *to, unsigned char bits) {
+    struct {
+        struct nlmsghdr n;
+        struct rtmsg r;
+        char room[128];
+    } q = {.n = {.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)), .nlmsg_type = RTM_NEWROUTE},
+           .r = {.rtm_family = AF_INET, .rtm_dst_len = bits, .rtm_table = table, .rtm_protocol = RTPROT_STATIC, .rtm_type = type,
+                 .rtm_scope = type == RTN_LOCAL ? RT_SCOPE_HOST : RT_SCOPE_UNIVERSE}};
+    uint32_t index = if_nametoindex(device), source = inet_addr("192.0.2.2"), via = gateway ? inet_addr(gateway) : 0, target = inet_addr(to);
+    attribute(&q.n, RTA_OIF, &index, 4), attribute(&q.n, RTA_PREFSRC, &source, 4);
+    if (bits) attribute(&q.n, RTA_DST, &target, 4);
+    if (gateway) attribute(&q.n, RTA_GATEWAY, &via, 4);
+    ask_kernel(&q.n, "simulated route");
+}
+
+static void simulated_network(void) {
+    int module = open("/modules/dummy.ko", O_RDONLY | O_CLOEXEC);
+    need(module >= 0 && !syscall(SYS_finit_module, module, "numdummies=0", 0), "simulated interface module");
+    close(module);
+    struct {
+        struct nlmsghdr n;
+        struct ifinfomsg i;
+        char room[128];
+    } q = {.n = {.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)), .nlmsg_type = RTM_NEWLINK}};
+    struct rtattr *info = (struct rtattr *)((char *)&q + NLMSG_ALIGN(q.n.nlmsg_len));
+    attribute(&q.n, IFLA_IFNAME, "eth0", 5);
+    info = (struct rtattr *)((char *)&q + NLMSG_ALIGN(q.n.nlmsg_len));
+    attribute(&q.n, IFLA_LINKINFO, "", 0);
+    attribute(&q.n, IFLA_INFO_KIND, "dummy", 5);
+    info->rta_len = (unsigned short)((char *)&q + q.n.nlmsg_len - (char *)info);
+    ask_kernel(&q.n, "simulated interface");
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct ifreq r = {0};
+    struct sockaddr_in *a = (struct sockaddr_in *)&r.ifr_addr;
+    strcpy(r.ifr_name, "eth0");
+    a->sin_family = AF_INET, a->sin_addr.s_addr = inet_addr("192.0.2.2");
+    need(!ioctl(s, SIOCSIFADDR, &r), "simulated address");
+    a->sin_addr.s_addr = inet_addr("255.255.255.0");
+    need(!ioctl(s, SIOCSIFNETMASK, &r), "simulated netmask");
+    r.ifr_flags = IFF_UP | IFF_RUNNING;
+    need(!ioctl(s, SIOCSIFFLAGS, &r), "simulated interface up");
+    close(s);
+    route(RTN_UNICAST, RT_TABLE_MAIN, "eth0", "192.0.2.1", "0.0.0.0", 0);  // プログラムから見える既定の経路
+    // カーネルは二つの表を一つにまとめ、最も長く一致する経路を選ぶ。見せるための経路より細かく分けて、必ずこちらを選ばせる
+    route(RTN_LOCAL, RT_TABLE_LOCAL, "lo", NULL, "0.0.0.0", 1), route(RTN_LOCAL, RT_TABLE_LOCAL, "lo", NULL, "128.0.0.0", 1);
+    route(RTN_LOCAL, RT_TABLE_LOCAL, "lo", NULL, "192.0.2.0", 25), route(RTN_LOCAL, RT_TABLE_LOCAL, "lo", NULL, "192.0.2.128", 25);
+    mkdir("/vm/etc", 0755);
+    unlink("/vm/etc/resolv.conf");
+    int f = open("/vm/etc/resolv.conf", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+    need(f >= 0 && write(f, "nameserver 192.0.2.53\n", 22) == 22, "simulated resolver");
+    close(f);
+}
+
+// 名前ごとに 198.18.0.0/15 (RFC 2544) の別の番地を返し、後の接続がどの名前に向けたものか分かるようにする。
+static size_t answer_name(uint8_t *p, size_t size, size_t room) {
+    static uint8_t names[NAMES][256];
+    static unsigned count;
+    size_t at = 12;
+    if (size < 17 || p[2] & 0x80 || p[4] || p[5] != 1) return 0;
+    while (at < size && p[at]) {
+        if (p[at] > 63) return 0;
+        at += p[at] + 1u;
+    }
+    size_t length = at - 12, end = at + 5;
+    if (end > size || length > 255 || end + 16 > room) return 0;
+    int address = !p[at + 1] && p[at + 2] == 1;
+    p[2] = (uint8_t)(0x80 | (p[2] & 1)), p[3] = 0x80;
+    memset(p + 6, 0, 6);
+    if (!address || !length) return end;
+    uint8_t name[256] = {0};
+    for (size_t i = 0; i < length; ++i) name[i] = (uint8_t)tolower(p[12 + i]);
+    unsigned n = 0;
+    while (n < count && memcmp(names[n], name, sizeof name)) ++n;
+    if (n == count && count < NAMES) memcpy(names[count++], name, sizeof name);
+    if (n == NAMES) n = NAMES - 1;
+    uint8_t record[16] = {0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 18, (uint8_t)((n + 1) >> 8), (uint8_t)(n + 1)};
+    p[7] = 1;
+    memcpy(p + end, record, sizeof record);
+    return end + sizeof record;
+}
+
+static void answer_names(int s) {
+    uint8_t packet[1500], control[128] __attribute__((aligned(8)));
+    struct sockaddr_in from;
+    struct iovec v = {packet, sizeof packet};
+    struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &v, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = sizeof control};
+    ssize_t n = recvmsg(s, &m, 0);
+    struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&m) : NULL;
+    if (!c || c->cmsg_type != IP_PKTINFO) return;
+    struct in_pktinfo *to = (struct in_pktinfo *)CMSG_DATA(c);
+    to->ipi_spec_dst = to->ipi_addr, to->ipi_ifindex = 0;  // 尋ねられた番地から答える
+    if ((v.iov_len = answer_name(packet, (size_t)n, sizeof packet))) sendmsg(s, &m, MSG_NOSIGNAL);
+}
+
+static const char PAGE[] = "<html><body>SABLE simulated response</body></html>\n";
+
+// 先頭がHTTPの要求に見え、ヘッダーが終わったときだけ固定のページを返す。ほかは受け取るだけで、答えない。
+static void serve(const int *listening, int names) {
+    static struct {
+        int fd;
+        int64_t until;
+        uint32_t got, tail;
+        char first[4];
+        uint8_t done;
+    } c[CONNECTIONS];
+    struct pollfd p[PORT_COUNT + 1 + CONNECTIONS];
+    for (;;) {
+        int64_t now = now_ms();
+        for (int i = 0; i < PORT_COUNT; ++i) p[i] = (struct pollfd){listening[i], POLLIN, 0};
+        p[PORT_COUNT] = (struct pollfd){names, POLLIN, 0};
+        for (int i = 0; i < CONNECTIONS; ++i) {
+            if (c[i].fd && now > c[i].until) close(c[i].fd), c[i].fd = 0;
+            p[PORT_COUNT + 1 + i] = (struct pollfd){c[i].fd ? c[i].fd : -1, POLLIN, 0};
+        }
+        if (poll(p, PORT_COUNT + 1 + CONNECTIONS, 200) <= 0) continue;
+        if (p[PORT_COUNT].revents) answer_names(names);
+        for (int i = 0; i < CONNECTIONS; ++i) {
+            uint8_t data[4096];
+            if (!p[PORT_COUNT + 1 + i].revents) continue;
+            ssize_t n = recv(c[i].fd, data, sizeof data, 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EAGAIN) continue;
+                close(c[i].fd), c[i].fd = 0;
+                continue;
+            }
+            for (ssize_t k = 0; k < n && !c[i].done; ++k) {
+                if (c[i].got < 4) c[i].first[c[i].got] = (char)data[k];
+                if (c[i].got < 1u << 20) ++c[i].got;
+                c[i].tail = c[i].tail << 8 | data[k];
+                static const char *const verbs[] = {"GET ", "POST", "HEAD", "PUT "};
+                int http = 0;
+                for (int j = 0; j < 4; ++j) http |= !memcmp(c[i].first, verbs[j], 4);
+                if (!http || c[i].tail != 0x0D0A0D0A) continue;
+                char reply[256];
+                int size = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\n"
+                                    "Connection: close\r\n\r\n%s", sizeof PAGE - 1, c[i].first[0] == 'H' ? "" : PAGE);
+                c[i].done = 1, c[i].until = now + 3000;
+                if (send(c[i].fd, reply, (size_t)size, MSG_NOSIGNAL) > 0) shutdown(c[i].fd, SHUT_WR);
+            }
+        }
+        for (int i = 0; i < PORT_COUNT; ++i) {
+            if (!p[i].revents) continue;
+            int fd = accept4(listening[i], NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK), k = 0;
+            while (k < CONNECTIONS && c[k].fd) ++k;
+            if (fd >= 0 && k == CONNECTIONS) close(fd), fd = -1;
+            if (fd < 0) continue;
+            memset(&c[k], 0, sizeof c[k]);
+            c[k].fd = fd, c[k].until = now + 30000;
+        }
+    }
+}
+
+static void simulated_service(void) {
+    int listening[PORT_COUNT], on = 1;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53)};
+    int names = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    need(names >= 0 && !setsockopt(names, IPPROTO_IP, IP_PKTINFO, &on, sizeof on) && !bind(names, (struct sockaddr *)&a, sizeof a),
+         "simulated names");
+    for (int i = 0; i < PORT_COUNT; ++i) {
+        a.sin_port = htons(PORTS[i]);
+        listening[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        need(listening[i] >= 0 && !bind(listening[i], (struct sockaddr *)&a, sizeof a) && !listen(listening[i], 16), "simulated service");
+    }
+    pid_t pid = fork();
+    need(pid >= 0, "simulated service");
+    if (!pid) {
+        need(!setgroups(0, NULL) && !setgid(GUEST_UID + 1) && !setuid(GUEST_UID + 1) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+             "simulated user");
+        serve(listening, names);
+    }
+    close(names);
+    for (int i = 0; i < PORT_COUNT; ++i) close(listening[i]);
 }
 
 static int64_t now_ms(void) {
@@ -314,7 +519,7 @@ static void program(const char *name, int out, int err, unsigned processes, uint
     char path[64], places[256] = "POCKETNT_BREAK=";
     struct rlimit p = {processes, processes}, none = {0, 0};
     char *env[] = {"HOME=/tmp", "TMPDIR=/tmp", "PATH=/", "POCKETNT_NTTRACE=all", "POCKETNT_LOGTIME=1",
-                   "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory",
+                   "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory", "SABLE_STOP=/out/stop",
                    "POCKETNT_SCREEN=/out/screen.bmp", "POCKETNT_SCREEN_SIZE=1024x768", "POCKETNT_GPU=0", points ? places : NULL, NULL};
     snprintf(path, sizeof path, "C:\\sable\\%s", name);
     for (unsigned i = 0; i < POINT_COUNT; ++i) {
@@ -393,12 +598,15 @@ static void forward_files(int watch) {
 
 // 終了したプロセスが残したメモリの記録。一件ごとに長さを前に付ける。長さ0は、上限で送れなかったものがある印。
 static void forward_memory(char *buffer) {
-    uint32_t left = 4 << 20;
-    DIR *d = opendir("/vm/out");
-    for (struct dirent *e; d && (e = readdir(d));) {
+    uint32_t left = 8 << 20;
+    struct dirent **names = NULL;
+    int count = scandir("/vm/out", &names, NULL, versionsort);  // 番号の小さい、先に始まったプロセスから
+    int dir = open("/vm/out", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (int i = 0; i < count; ++i) {
+        struct dirent *e = names[i];
         struct stat st;
         if (strncmp(e->d_name, "memory.", 7)) continue;
-        int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        int fd = openat(dir, e->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size) {
             uint32_t size = st.st_size > left ? 0 : (uint32_t)st.st_size;
             send_frame(MEMORY, &size, sizeof size);
@@ -408,7 +616,46 @@ static void forward_memory(char *buffer) {
         }
         if (fd >= 0) close(fd);
     }
+    if (dir >= 0) close(dir);
+}
+
+// 検体と、そこから始まったプロセスが残っているか。実行部品はすべて GUEST_UID で動く。
+static int programs_left(void) {
+    DIR *d = opendir("/proc");
+    int left = 0;
+    for (struct dirent *e; d && !left && (e = readdir(d));) {
+        char path[300], state[256];
+        struct stat st;
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        snprintf(path, sizeof path, "/proc/%s", e->d_name);
+        if (stat(path, &st) || st.st_uid != GUEST_UID) continue;
+        snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+        char *after = read_line(path, state, sizeof state) ? strrchr(state, ')') : NULL;
+        left = after && after[1] && after[2] != 'Z';
+    }
     if (d) closedir(d);
+    return left;
+}
+
+// 時間切れのプロセスに、自分のメモリを書き残させる。書き終えた印（大きさ0の記録）が揃うか、二秒で先へ進む。
+static void ask_for_memory(void) {
+    int fd = open("/vm/out/stop", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+    for (int64_t began = now_ms(), waited = 0; waited < 2000; usleep(50000), waited = now_ms() - began) {
+        DIR *d = opendir("/vm/out");
+        int writing = 0;
+        for (struct dirent *e; d && (e = readdir(d));) {
+            uint32_t last[10];
+            struct stat st;
+            if (strncmp(e->d_name, "memory.", 7)) continue;
+            int f = openat(dirfd(d), e->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (f >= 0 && !fstat(f, &st) && S_ISREG(st.st_mode))
+                writing |= pread(f, last, sizeof last, st.st_size - (off_t)sizeof last) != sizeof last || last[6] != 0;
+            if (f >= 0) close(f);
+        }
+        if (d) closedir(d);
+        if (!writing && waited >= 400) return;
+    }
 }
 
 enum { MAX_FRAMES = 60, MAX_SCREEN = 4 << 20, MAX_SIDE = 2048, INTERVAL_MS = 300 };
@@ -497,17 +744,19 @@ int main(void) {
     }
 
     need(head.count > 0, "no program");
-    need(!(head.flags & ~1u & 0xff) && !(head.flags >> POINT_SHIFT >> POINT_COUNT), "flags");
+    need(!(head.flags & ~3u & 0xff) && (head.flags & 3) != 3 && !(head.flags >> POINT_SHIFT >> POINT_COUNT), "flags");
     prepare_root();
     for (uint32_t i = 0; i < head.count; ++i) {
         files[i].name[31] = 0;
         need(!strchr(files[i].name, '/') && files[i].name[0] != '.' && files[i].size <= 32 << 20, "fixture entry");
         copy_file(disk, files[i].name, files[i].offset, files[i].size);
     }
+    if (head.flags & 2) simulated_network();
     int packets = capture(), files_written = watch_files();
     if (head.flags & 1) mock_service();
+    if (head.flags & 2) simulated_service();
 
-    int out[2], err[2], trace = -1, events = -1, status = 0, ended = 0;
+    int out[2], err[2], trace = -1, events = -1, status = 0, code = 0, ended = 0;
     need(!pipe2(out, O_CLOEXEC | O_NONBLOCK) && !pipe2(err, O_CLOEXEC | O_NONBLOCK), "pipes");
     fcntl(out[1], F_SETFL, 0), fcntl(err[1], F_SETFL, 0);
     send_clock(0);
@@ -517,7 +766,8 @@ int main(void) {
     need(pid >= 0, "fork");
     if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags >> POINT_SHIFT);
     close(out[1]), close(err[1]);
-    while (!ended && now_ms() < deadline) {
+    int left = 1;
+    while (left && now_ms() < deadline) {
         struct pollfd p[3] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}, {files_written, POLLIN, 0}};
         poll(p, 3, 50);
         forward_files(files_written);
@@ -529,10 +779,13 @@ int main(void) {
         forward_screen(0);
         for (pid_t w; (w = waitpid(-1, &status, WNOHANG)) > 0;)
             if (w == pid) {
-                ended = 1;
+                ended = 1, code = status;
                 break;
             }
+        // 最初のプロセスが先に終わっても、起動された側を時間まで見続ける
+        if (ended) left = programs_left();
     }
+    if (left) ask_for_memory();
     kill(-1, SIGKILL);
     for (int i = 0; i < 2; ++i)
         for (ssize_t n; (n = read(i ? err[0] : out[0], buffer, CHUNK)) > 0;) send_frame(i ? ERR : OUT, buffer, (uint32_t)n);
@@ -544,5 +797,5 @@ int main(void) {
     forward_memory(buffer);
     send_clock(packets_lost(packets));
     forward_file("/vm/out/trace.log", &trace, TRACE, buffer, -1);
-    finish(ended ? (WIFEXITED(status) ? (uint32_t)WEXITSTATUS(status) : 0x80000000u | (uint32_t)WTERMSIG(status)) : 0, !ended);
+    finish(ended ? (WIFEXITED(code) ? (uint32_t)WEXITSTATUS(code) : 0x80000000u | (uint32_t)WTERMSIG(code)) : 0, left);
 }

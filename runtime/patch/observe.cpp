@@ -6,6 +6,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -15,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -30,7 +34,7 @@ namespace {
 
 enum class What : u8 {
     Unknown, None, CreateFile, OpenFile, ReadFile, WriteFile, SetFile, DeleteFile, CreateKey, OpenKey, SetValue, QueryValue, DeleteValue,
-    DeleteKey, CreateProcess, EndProcess, Ioctl
+    DeleteKey, CreateProcess, EndProcess, Ioctl, Protect, Free
 };
 
 What what_of(u32 ssn, const char* name) {
@@ -42,7 +46,8 @@ What what_of(u32 ssn, const char* name) {
         {"NtSetInformationFile", What::SetFile}, {"NtDeleteFile", What::DeleteFile}, {"NtCreateKey", What::CreateKey},
         {"NtOpenKey", What::OpenKey}, {"NtOpenKeyEx", What::OpenKey}, {"NtSetValueKey", What::SetValue},
         {"NtQueryValueKey", What::QueryValue}, {"NtDeleteValueKey", What::DeleteValue}, {"NtDeleteKey", What::DeleteKey},
-        {"NtCreateUserProcess", What::CreateProcess}, {"NtTerminateProcess", What::EndProcess}, {"NtDeviceIoControlFile", What::Ioctl}};
+        {"NtCreateUserProcess", What::CreateProcess}, {"NtTerminateProcess", What::EndProcess}, {"NtDeviceIoControlFile", What::Ioctl},
+        {"NtProtectVirtualMemory", What::Protect}, {"NtFreeVirtualMemory", What::Free}};
     w = What::None;
     for (auto& [n, k] : kNames)
         if (name && n == name) w = k;
@@ -90,60 +95,145 @@ int output() {
     return fd;
 }
 
-// What the program leaves in its own memory: the pages that it can write to and that are not empty, of its own image and of what it
-// allocated. Only as it ends, only of itself, and only so much. An entry without a size is the last one; its flag says whether that is all.
+// What the program has in its own memory: pages that are not empty, of its own image and of what it allocated. An entry without a size
+// is the last one; its flag says whether that is all. Of the others it says when they were taken.
 struct Piece {
     u64 address, allocation, at;
-    u32 size, protect, type, whole;
+    u32 size, protect, type, flag;
 };
 static_assert(sizeof(Piece) == 40);
 
-void keep_memory() {
-    static std::atomic<bool> begun{false};
-    const char* to = std::getenv("SABLE_MEMORY");
-    if (!to || begun.exchange(true)) return;
-    const u32 pid = static_cast<u32>(process().pid);
-    const int f = ::open((std::string(to) + "." + std::to_string(pid)).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (f < 0) return;
-    constexpr u32 kPage = 4096, kMost = 2u << 20, kPieceMost = 256u << 10;
-    const u32 head[4] = {0x4C424153, 0x4D454D45, 1, pid};  // "SABLEMEM", version
-    bool good = ::write(f, head, sizeof head) == sizeof head, whole = true;
-    std::string body;
-    Piece p{};
-    u32 total = 0;
-    auto flush = [&] {
-        if (body.empty()) return;
-        p.size = static_cast<u32>(body.size());
-        good = good && ::write(f, &p, sizeof p) == sizeof p && ::write(f, body.data(), body.size()) == static_cast<ssize_t>(body.size());
-        body.clear();
-    };
-    auto& as = AddressSpace::get();
-    MemInfo m;
-    u64 a = 0x10000;
-    for (int pass = 0; pass < 2; ++pass)  // its image first
-        for (a = 0x10000; a < as.limit() && as.query(a, m) && m.RegionSize; a = m.BaseAddress + m.RegionSize) {
-            if (m.State != 0x1000 || m.Protect & 0x100 || !(m.Protect & 0xCC)) continue;  // committed, no guard, can be written to
-            if (m.Type == 0x1000000) {
-                auto s = as.section_at(a);
-                if (pass || !s || s->nt_path != process().image_path) continue;
-            } else if (m.Type != 0x20000 || !pass) continue;
-            for (u64 at = m.BaseAddress; at < m.BaseAddress + m.RegionSize; at += kPage) {
-                char page[kPage];
-                const iovec mine{page, kPage}, there{reinterpret_cast<void*>(at), kPage};
-                const bool some = process_vm_readv(getpid(), &mine, 1, &there, 1, 0) == kPage &&
-                                  std::any_of(page, page + kPage, [](char c) { return c != 0; });
-                if (!some || body.size() >= kPieceMost) flush();
-                if (!some) continue;
-                if (total >= kMost) { whole = false; break; }
-                if (body.empty()) p = {at, m.AllocationBase, now(), 0, m.Protect, m.Type, 0};
-                body.append(page, kPage), total += kPage;
+enum Why : u32 { kAtExit = 0, kMadeExecutable = 1, kFreed = 2, kStopped = 3 };
+constexpr u32 kWritable = 0xCC, kExecutable = 0xF0, kPrivate = 0x20000, kImage = 0x1000000;
+
+// One file for each process. Only of itself, and only so much: what it does on its way has an allowance of its own, so that it cannot
+// use up what is for its end.
+class Memory {
+public:
+    static Memory& get() {
+        static Memory* m = new Memory;  // never destroyed: threads may still run as the process ends
+        return *m;
+    }
+
+    // All that it can write to or that it may have written and can run, as it ends or is about to be stopped.
+    void finish(Why why) {
+        std::lock_guard lk(mu_);
+        if (!open()) return;
+        auto& as = AddressSpace::get();
+        MemInfo m;
+        bool changed = false;
+        u32 left = 2u << 20;
+        for (int pass = 0; pass < 3; ++pass)  // its image, then code, then data
+            for (u64 a = 0x10000; a < as.limit() && as.query(a, m, &changed) && m.RegionSize; a = m.BaseAddress + m.RegionSize) {
+                const bool run = m.Protect & kExecutable, image = m.Type == kImage;
+                if (m.State != 0x1000 || m.Protect & 0x100 || (m.Protect & 0xFF) == 1) continue;
+                if (!(m.Protect & kWritable) && !(run && (!image || changed))) continue;
+                if (image ? pass != 0 || !own(a) : m.Type != kPrivate || pass != (run ? 1 : 2)) continue;
+                if (!pages(m.BaseAddress, m.BaseAddress + m.RegionSize, m, why, left)) whole_ = false;
             }
-            flush();
-            if (!whole) break;
+        const Piece end{0, 0, now(), 0, 0, 0, whole_ && good_};
+        [[maybe_unused]] const ssize_t n = ::write(file_, &end, sizeof end);
+        ::close(file_);
+        ended_ = true;
+    }
+
+    // Code that it wrote: before it is closed for writing, or before it goes.
+    void code(u64 start, u64 size, Why why) {
+        std::lock_guard lk(mu_);
+        if (ended_ || !start || size > 1ull << 40) return;
+        auto& as = AddressSpace::get();
+        MemInfo m;
+        if (!size) {
+            if (!as.query(start, m) || m.State == 0x10000) return;
+            start = m.AllocationBase;
         }
-    p = {0, 0, now(), 0, 0, 0, whole && good};
-    [[maybe_unused]] const ssize_t n = ::write(f, &p, sizeof p);
-    ::close(f);
+        const u64 allocation = start, end = size ? start + size : as.limit();
+        for (u64 a = start & ~0xFFFull; a < end && as.query(a, m) && m.RegionSize; a = m.BaseAddress + m.RegionSize) {
+            if (!size && m.AllocationBase != allocation) break;
+            if (m.State != 0x1000 || m.Protect & 0x100 || !(m.Protect & (why == kFreed ? kExecutable : kWritable))) continue;
+            if (m.Type != kPrivate && !(m.Type == kImage && own(a))) continue;
+            if (!open()) return;
+            if (!pages(a, std::min(m.BaseAddress + m.RegionSize, end), m, why, code_left_)) whole_ = false;
+        }
+    }
+
+private:
+    bool own(u64 at) {
+        auto s = AddressSpace::get().section_at(at);
+        return s && s->nt_path == process().image_path;
+    }
+    bool open() {
+        if (ended_ || tried_) return !ended_ && file_ >= 0;
+        tried_ = true;
+        const char* to = std::getenv("SABLE_MEMORY");
+        if (!to) return false;
+        const u32 pid = static_cast<u32>(process().pid);
+        const int f = ::open((std::string(to) + "." + std::to_string(pid)).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (f < 0) return false;
+        file_ = ::fcntl(f, F_DUPFD_CLOEXEC, 400);
+        if (file_ < 0) file_ = f;
+        else ::close(f);
+        const u32 head[4] = {0x4C424153, 0x4D454D45, 1, pid};  // "SABLEMEM", version
+        good_ = ::write(file_, head, sizeof head) == sizeof head;
+        return true;
+    }
+    // False when there was no room for all of it.
+    bool pages(u64 from, u64 to, const MemInfo& m, Why why, u32& left) {
+        constexpr u32 kPage = 4096;
+        std::string body;
+        Piece p{};
+        auto flush = [&] {
+            if (body.empty()) return;
+            p.size = static_cast<u32>(body.size());
+            const u64 sum = std::hash<std::string>{}(body);
+            if (why == kAtExit || why == kStopped || std::exchange(seen_[p.address], sum) != sum) {  // the same again says nothing new
+                left -= p.size;
+                good_ = good_ && ::write(file_, &p, sizeof p) == sizeof p &&
+                        ::write(file_, body.data(), body.size()) == static_cast<ssize_t>(body.size());
+            }
+            body.clear();
+        };
+        for (u64 at = from; at < to; at += kPage) {
+            char page[kPage];
+            const iovec mine{page, kPage}, there{reinterpret_cast<void*>(at), kPage};
+            const bool some = process_vm_readv(getpid(), &mine, 1, &there, 1, 0) == kPage &&
+                              std::any_of(page, page + kPage, [](char c) { return c != 0; });
+            if (!some) {
+                flush();
+                continue;
+            }
+            if (body.size() + kPage > left) return flush(), false;
+            if (body.empty()) p = {at, m.AllocationBase, now(), 0, m.Protect, m.Type, why};
+            body.append(page, kPage);
+        }
+        flush();
+        return true;
+    }
+
+    std::mutex mu_;
+    std::map<u64, u64> seen_;
+    int file_ = -1;
+    u32 code_left_ = 1u << 20;
+    bool tried_ = false, ended_ = false, good_ = true, whole_ = true;
+};
+
+// The guest's init makes this file when the time is over, and waits a little before it ends all.
+void* wait_for_stop(void*) {
+    const char* path = std::getenv("SABLE_STOP");
+    const timespec tenth{0, 100000000};
+    while (::access(path, F_OK)) nanosleep(&tenth, nullptr);
+    Memory::get().finish(kStopped);
+    return nullptr;
+}
+
+void watch_for_stop() {
+    if (!std::getenv("SABLE_STOP")) return;
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);  // what comes for the program's threads is not for this one
+    pthread_t t;
+    if (!pthread_create(&t, nullptr, wait_for_stop, nullptr)) pthread_detach(t);
+    pthread_sigmask(SIG_SETMASK, &before, nullptr);
 }
 
 // A SOCKADDR of Windows: its families are 2 and 23, the rest is as everywhere.
@@ -223,6 +313,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
         start.wide("path", process().image_path);
         start.wide("command", process().command_line);
         start.write(0, false);
+        watch_for_stop();
     });
     const What what = what_of(ssn, name);
     if (what == What::None) return;
@@ -309,7 +400,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             keep = c.arg(0) != 0;  // 0 only ends the other threads
             o->number("self", c.arg(0) == ~0ull);
             o->number("code", c.arg32(1));
-            if (keep && c.arg(0) == ~0ull) keep_memory(), o->write(0, false);  // it does not come back
+            if (keep && c.arg(0) == ~0ull) Memory::get().finish(kAtExit), o->write(0, false);  // it does not come back
             break;
         case What::Ioctl: {
             auto f = handles().get(c.arg(0));
@@ -317,7 +408,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             const u64 in = c.arg(6);
             o->op = code >> 2 & 0x3FF;
             keep = f && f->type == ObjType::File && static_cast<File&>(*f).dev == Device::Afd && code >> 12 == 0x12 && in &&
-                   (o->op <= 1 || (o->op >= 5 && o->op <= 8) || o->op == 49);
+                   (o->op <= 1 || (o->op >= 5 && o->op <= 8) || o->op == 49 || o->op == 51 || o->op == 52);
             if (!keep) break;
             o->iosb = c.arg(4);
             u64 socket = c.arg(0);
@@ -327,17 +418,25 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             if (o->op == 0 && size > 4) o->text("address", address(in + 4, size - 4));
             if (o->op == 1 && size > 24) o->text("address", address(in + 24, size - 24));
             if (o->op == 49 && size > 4) o->text("address", address(in + 4, size - 4));
-            if (o->op >= 5 && o->op <= 8 && size >= 16) {  // {WSABUF*, count, ...}, a WSABUF is {ULONG length; char*}
+            if (o->op >= 5 && o->op != 49 && size >= 16) {  // {WSABUF*, count, ...}, a WSABUF is {ULONG length; char*}
                 const u64 buffers = *gp<u64>(in);
                 const u32 count = std::min<u32>(*gp<u32>(in + 8), 64);
                 for (u32 i = 0; buffers && i < count; ++i) o->length += *gp<u32>(buffers + i * 16);
                 if (buffers && count) o->data = *gp<u64>(buffers + 8), o->kind = *gp<u32>(buffers);
                 o->number("size", o->length);
-                if (o->op >= 7) o->text("data", bytes(o->data, o->kind));
+                if (o->op == 7 || o->op == 8 || o->op == 52) o->text("data", bytes(o->data, o->kind));
                 if (o->op == 8 && size >= 104) o->text("address", address(*gp<u64>(in + 96), *gp<u32>(in + 88)));
+                if (o->op == 52 && size >= 56 && *gp<u64>(in + 24)) o->text("address", address(*gp<u64>(in + 24), *gp<u32>(in + 32)));
             }
             break;
         }
+        case What::Protect:
+        case What::Free:
+            keep = false;  // not a line of its own: what matters is what was there
+            if (c.arg(0) != ~0ull || !c.arg(1) || !c.arg(2)) break;
+            if (what == What::Free) Memory::get().code(*gp<u64>(c.arg(1)), *gp<u64>(c.arg(2)), kFreed);
+            else if (c.arg32(3) & kExecutable) Memory::get().code(*gp<u64>(c.arg(1)), *gp<u64>(c.arg(2)), kMadeExecutable);
+            break;
         default: keep = false;
     }
     if (std::exchange(c.th->bad_pointer, bad_before)) o->unreadable = true;
@@ -364,7 +463,7 @@ void Observation::done(u32 status) {
             break;
         case What::Ioctl:
             if (good && o.op >= 5) o.number("moved", moved);
-            if (good && (o.op == 5 || o.op == 6)) o.text("data", bytes(o.data, std::min<u64>(moved, o.kind)));
+            if (good && (o.op == 5 || o.op == 6 || o.op == 51)) o.text("data", bytes(o.data, std::min<u64>(moved, o.kind)));
             break;
         case What::CreateKey:
             if (good && o.out) o.number("result", *gp<u32>(o.out));

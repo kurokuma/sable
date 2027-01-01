@@ -8,10 +8,11 @@ import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from ipaddress import ip_address, ip_network
 from typing import Any
 
 from ..compatibility.cape.signatures import evaluate
-from ..core.fixtures import sha256
+from ..core.fixtures import Network, sha256
 from ..core.models import (
     Artifact,
     AttackMapping,
@@ -198,14 +199,20 @@ def _fields(c: ConfigRecord) -> dict[str, Any]:
                                  "build", "extra"})  # fmt: skip
 
 
+SIMULATED = [ip_network(n) for n in ("198.18.0.0/15", "192.0.2.0/24", "127.0.0.0/8", "224.0.0.0/4")]
 PCAP_MAGICS = (b"\x4d\x3c\xb2\xa1", b"\xd4\xc3\xb2\xa1")
 
 
-def network_iocs(flows: list[dict[str, Any]], basis: Any) -> list[IOCCandidate]:
+def simulated_address(value: str) -> bool:
+    """模擬の名前解決が答えた番地、模擬ネットワーク自身の番地、同じ網の中だけの同報。現実の相手を指さない。"""
+    return any(ip_address(value) in n for n in SIMULATED)
+
+
+def network_iocs(flows: list[dict[str, Any]], basis: Any, simulated: bool = False) -> list[IOCCandidate]:
     out = []
 
     def add(kind: Any, value: Any, ref: str) -> None:
-        if value:
+        if value and not (simulated and kind == "ipv4" and simulated_address(str(value))):
             out.append(IOCCandidate(type=kind, value=str(value)[:4096], basis=basis, sources=[ref], synthetic=True))
 
     for f in flows:
@@ -481,7 +488,7 @@ def memory_dump(
                 job_id=job_id, seq=0, monotonic_ns=p["ns"], timestamp_utc=guest_time(x, p["ns"]), origin=Origin.runner,
                 category="memory", action="memory_kept", outcome="success", subject=Subject(process_id=found["pid"]),
                 parameters={"operation": "keep", "address": f"0x{p['address']:x}", "size": p["size"],
-                            "protect": p["protect"], "image": p["image"]},
+                            "protect": p["protect"], "image": p["image"], "when": p["when"]},
                 evidence_refs=[ref], observed_or_inferred=Basis.observed, backend="sable-runtime", coverage=level,
             ))  # fmt: skip
     before = len(r.configs)
@@ -509,6 +516,20 @@ def memory_dump(
         start, end = p["offset"], p["offset"] + p["size"]
         inside = [m | {"strings": [s for s in m["strings"] if start <= s["offset"] < end]} for m in hits or []]
         cape_configs(data[start:end], digest, [m for m in inside if m["strings"]], r, start)
+    for address, when, body in memory.programs(data, found["pieces"]):
+        program = sha256(body)
+        r.blobs.append(body)
+        r.artifacts.append(Artifact(job_id=job_id, sha256=program, size=len(body), kind="extracted",
+                                    name=f"program-0x{address:x}", parent_sha256=digest,
+                                    method=f"memory:program:{when}",
+                                    evidence_refs=[p["evidence_ref"] for p in found["pieces"]
+                                                   if address <= p["address"] < address + len(body)][:32]))  # fmt: skip
+        scan = analyze("yara", body)
+        if scan.status == "ok":
+            yara_matches(scan.result, program, r, "メモリ内のPE: ")
+            cape_configs(body, program, scan.result["matches"], r)
+        else:
+            r.problem("yara:program", scan)
     method = "stored_dump" if x is None else "process_exit_snapshot"
     r.memory.append({"process_id": found["pid"], "sha256": digest, "complete": found["complete"],
                      "pieces": found["pieces"], "method": method, "synthetic": x is None})  # fmt: skip
@@ -521,9 +542,12 @@ def memory_dump(
 
 
 def memories(job_id: str, x: ExecutionResult, r: Result) -> None:
-    """終了時に残されたメモリを、プロセスごとに分けて調べる。強制終了されたプロセスの分はない。"""
-    started = {e.subject.process_id for e in r.events if e.action == "process_start"}
+    """残されたメモリを、プロセスごとに分けて調べる。ほかのプロセスに強制終了されたものは、途中までか、残らない。"""
+    started = {e.subject.process_id for e in r.events
+               if e.action == "process_start" and not e.parameters.get("background")}  # fmt: skip
+    others = set(r.coverage.get("observation", {}).get("background", {}).get("processes", []))
     dumps, complete = memory.split(x.memory)
+    dumps = [d for d in dumps if int.from_bytes(d[12:16], "little") not in others]
     for data in dumps:
         r.blobs.append(data)
         r.artifacts.append(Artifact(job_id=job_id, sha256=sha256(data), size=len(data), kind="memory",
@@ -533,7 +557,7 @@ def memories(job_id: str, x: ExecutionResult, r: Result) -> None:
     r.coverage["memory"] = {
         "method": "process_exit_snapshot", "count": len(r.memory), "missing_processes": len(missing),
         "complete": bool(started) and complete and not missing and x.clock_end is not None,
-        "scope": "終了時に書込み可能で空でない、自分の領域だけ",
+        "scope": "空でない自分の領域。終了時と時間切れの時、書いた内容を実行可能に変える時、実行可能な領域を解放する時",
     }  # fmt: skip
     r.events.sort(key=lambda e: e.monotonic_ns or 0)
     r.iocs = merge_iocs(r.iocs)
@@ -581,8 +605,28 @@ def dropped(job_id: str, parent: str, x: ExecutionResult, limit: int, r: Result)
     r.iocs = merge_iocs(r.iocs)
 
 
-def observe(job_id: str, x: ExecutionResult, r: Result) -> None:
+PEERS = {
+    "none": "通信相手はいない",
+    "mock": "固定の応答を返す、VM内の試験用の相手",
+    "simulated": "VM内の模擬の相手。名前解決には必ず成功し、番地も応答も本物ではない",
+}
+
+
+def signatures(r: Result) -> None:
+    """記録がすべて揃ってから評価する。"""
+    seen = r.coverage.get("observation", {})
+    if "observed_calls" not in seen:
+        return
+    available: set[str] = {"direct_nt", "runner"} | ({"memory"} if r.coverage["memory"]["count"] else set())
+    mine = [e for e in r.events if not e.parameters.get("background")]
+    matches, attack = evaluate(mine, available, not seen["complete"], frozenset(behavior.CALLS))
+    r.matches += matches
+    r.attack += attack
+
+
+def observe(job_id: str, x: ExecutionResult, r: Result, network: Network = "none") -> None:
     """実行中に記録したシステムコールと通信を r.events と r.network へ加える。"""
+    r.coverage["network_peer"] = {"mode": network, "note": PEERS[network]}
     if not x.events and not x.pcap:
         r.coverage["observation"] = {"complete": False, "reason": "観測データを受け取っていない"}
         return
@@ -628,18 +672,21 @@ def observe(job_id: str, x: ExecutionResult, r: Result) -> None:
                 action=own or c["call"], outcome="success" if own else c["outcome"],
                 subject=Subject(process_id=c["pid"], thread_id=c["tid"], parent_ref=parents.get(c["pid"]),
                                 process_name=names.get(c["pid"])),
-                parameters=c["parameters"], evidence_refs=[f"blob:{log}@{c['at'][0]}+{c['at'][1]}"],
+                parameters=c["parameters"] | ({"background": True} if c["background"] else {}),
+                evidence_refs=[f"blob:{log}@{c['at'][0]}+{c['at'][1]}"],
                 observed_or_inferred=Basis.observed, backend="sable-runtime", coverage=level,
             ))  # fmt: skip
         except ValueError as e:
             complete = False
             r.errors.append(Problem(component="behavior", kind="error", message=f"不正なイベント: {e}"[:1000]))
+    inner = [id(f) for f in integrity.relayed(net["flows"])]
     connects = [e for e in found if e.category == "network" and e.parameters.get("operation") == "connect"]
     flows = []
     for f in net["flows"]:
         first, last = f.pop("first_ns"), f.pop("last_ns")
         start_ns = None if offset is None else max(first - offset, 0)
         f["duration_ns"] = last - first
+        f["relay"] = id(f) in inner
         host = f"[{f['destination']}]" if ":" in f["destination"] else f["destination"]
         target = f"{host}:{f['destination_port']}"
         refer(f, pcap)
@@ -663,17 +710,14 @@ def observe(job_id: str, x: ExecutionResult, r: Result) -> None:
         "complete": complete, "method": "nt_syscall + pcap", "events": len(calls["events"]),
         "observed_calls": sorted(set(behavior.CALLS) - behavior.NOT_SYSCALLS), "missing": calls["missing"],
         "malformed": calls["malformed"], "omitted": calls["omitted"], "packets": net["packets"],
-        "packets_lost": x.packets_lost, "pcap_complete": net["complete"],
+        "packets_lost": x.packets_lost, "pcap_complete": net["complete"], "background": calls["background"],
     }  # fmt: skip
     if not complete:
         r.errors.append(Problem(component="behavior", kind="limit", message="観測した記録に欠落または不正な行がある"))
     r.network += flows
-    r.iocs = merge_iocs([*r.iocs, *network_iocs(flows, "observed")])
+    r.iocs = merge_iocs([*r.iocs, *network_iocs(flows, "observed", network == "simulated")])
     if net["packets"]:
         suricata(x.pcap, False, r)
-    matches, attack = evaluate(found, {"direct_nt", "runner"}, not complete, frozenset(behavior.CALLS))
-    r.matches += matches
-    r.attack += attack
 
 
 def process(kind: str, job_id: str, data: bytes, stop: Callable[[], bool]) -> Result:

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PARTIAL = {"F09": ["zip"], "F10": ["incomplete"], "F11": ["truncated"], "F12": ["partial"], "F14": ["invalid"],
            "F18": ["bad_json", "truncated_config", "truncated_pe", "truncated_zip"]}  # fmt: skip
 EXPECTED = {(f, v): JobState.partial for f, names in PARTIAL.items() for v in names}
-EXPECTED[("F16", "x64")] = JobState.timed_out
+EXPECTED[("F16", "x64")] = EXPECTED[("F26", "x64")] = JobState.timed_out
 EXPECTED |= dict.fromkeys([("F20", "x64"), ("F22", "x64")], JobState.partial)  # 上限を超えることを試す検体
 
 

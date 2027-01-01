@@ -99,7 +99,7 @@ class Limits(Model):
     vcpus: int = Field(default=2, ge=1, le=4)
     scratch_mib: int = Field(default=2048, ge=16, le=8192)
     max_processes: int = Field(default=256, ge=8, le=1024)
-    max_log_bytes: int = Field(default=36 << 20, ge=1024, le=64 << 20)
+    max_log_bytes: int = Field(default=40 << 20, ge=1024, le=64 << 20)
     max_artifacts: int = Field(default=32, ge=0, le=256)
     max_artifact_bytes: int = Field(default=8 << 20, ge=0, le=64 << 20)
 

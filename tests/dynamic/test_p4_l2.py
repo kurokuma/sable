@@ -35,7 +35,9 @@ def test_memory_coverage_is_stated(lab):
     _, report, _ = lab("F08")
     assert report.memory[0]["synthetic"] is False and report.coverage["memory_read"] == "supported"
     assert report.memory[0]["method"] == "process_exit_snapshot"
-    _, report, _ = lab("F16")  # 時間上限で止めたプロセスの分はない
-    assert report.coverage["memory_read"] == "unsupported" and report.coverage["memory"]["missing_processes"] == 1
+    _, report, _ = lab("F16")  # 時間上限で止める直前の分
+    assert report.coverage["memory_read"] == "supported" and {p["when"] for p in report.memory[0]["pieces"]} == {
+        "stopped"
+    }
     _, report, _ = lab("F06")
     assert len(report.memory) == 2 and report.coverage["memory"]["complete"] is True

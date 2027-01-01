@@ -16,6 +16,10 @@ from .models import Limits, Model, Profile, Sha256
 MAX_FIXTURE_BYTES = 1 << 20
 
 
+Network = Literal["none", "mock", "simulated"]
+"""VM内の通信相手。noneは相手なし、mockはF07専用の固定応答、simulatedはすべての宛先に答える模擬。どれもVMの外へは出ない。"""
+
+
 class FixtureError(Exception):
     """照合に失敗した。理由は利用者に見せてよい文言にする。"""
 
@@ -136,8 +140,8 @@ class Resolved(Model):
         return self.fixture.points
 
     @property
-    def mock_network(self) -> bool:
-        return self.fixture.fixture_id == "F07"
+    def network(self) -> Network:
+        return {"F07": "mock", "F25": "simulated"}.get(self.fixture.fixture_id, "none")  # type: ignore[return-value]
 
     def read(self) -> bytes:
         """照合した内容そのものを返す。確認後の差替えを避けるため読込みは一度だけ。"""
@@ -154,7 +158,8 @@ class Uploaded:
     execute は、利用者がこの一件の実行を求めたこと。これだけでは実行せず、機器の承認を Controller が別に確かめる。
     """
 
-    kind, guest_name, mock_network = "upload", "sample.exe", False
+    kind, guest_name = "upload", "sample.exe"
+    network: Network = "simulated"
     points: Sequence[str] = ()
 
     def __init__(

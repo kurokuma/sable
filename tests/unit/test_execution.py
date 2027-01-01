@@ -38,7 +38,7 @@ class Recorder:
         return []
 
     def execute(self, sample, companions, limits, cancel, points=()):
-        self.ran.append((sample.guest_name, sample.sha256, companions, sample.mock_network, list(points)))
+        self.ran.append((sample.guest_name, sample.sha256, companions, sample.network, list(points)))
         return ExecutionResult(**self.result, cleanup=Cleanup(status="vm_destroyed"))
 
 
@@ -74,7 +74,7 @@ def test_both_permits_are_needed(lab, store, exe, monkeypatch):
     (job,) = c.submit_bytes("a.exe", exe, execute=True)
     job = c.wait(job.job_id, 60)
     assert job.profile == "standard" and job.state is JobState.complete, job.reason
-    assert c.backend.ran == [("sample.exe", job.sample_sha256, [], False, [])]
+    assert c.backend.ran == [("sample.exe", job.sample_sha256, [], "simulated", [])]
     r = store.get_report(job.job_id)
     assert r.fixture_mode is False and r.execution and not any(i.synthetic for i in r.ioc_candidates)
     with monkeypatch.context() as m:  # 保存データを別の機器へ移しても、承認は移らない

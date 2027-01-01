@@ -25,6 +25,14 @@ def _place(text: Any) -> tuple[str, int] | None:
         return None
 
 
+def relayed(flows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """実行部品の中の名前解決の中継。検体の問い合わせと同じ内容（番号だけ違う）が、本来の宛先にも出ているものだけ。"""
+    asked = {f["sent_hex"][4:] for f in flows if f["protocol"] == "udp" and f["destination_port"] == 53}
+    return [
+        f for f in flows if f["protocol"] == "udp" and f["destination"] == "127.0.0.1" and f["sent_hex"][4:] in asked
+    ]
+
+
 def check(
     calls: dict[str, Any],
     flows: list[dict[str, Any]],
@@ -34,6 +42,7 @@ def check(
 ) -> dict[str, Any]:
     """calls と flows は behavior ワーカーの出力。clock と exit_code は、検体とは別の権限で動くゲストのinitの申告値。"""
     events = calls["events"]
+    others = set(calls["background"]["processes"])
     found: list[str] = []
     if calls["repeated"]:
         found.append(f"同じ通し番号の記録が{calls['repeated']}件ある")
@@ -47,11 +56,12 @@ def check(
         if unborn := sorted({e["pid"] for e in events} - set(starts)):
             found.append(f"開始の記録がないプロセスがある: PID {', '.join(map(str, unborn[:8]))}")
         first = next((e["pid"] for e in events if e["call"] == "ProcessStart"), None)
-        if orphans := sorted(p for p in starts if p != first and p not in children):
+        if orphans := sorted(p for p in starts if p != first and p not in children and p not in others):
             found.append(f"起動した記録がないプロセスがある: PID {', '.join(map(str, orphans[:8]))}")
         asked = {_place(e["parameters"].get("address")) for e in events
                  if e["parameters"].get("operation") in CONNECTS}  # fmt: skip
-        silent = [f for f in flows if f["protocol"] in ("tcp", "udp")
+        inner = relayed(flows)
+        silent = [f for f in flows if f["protocol"] in ("tcp", "udp") and f not in inner
                   and _place(f"{f['destination']}:{f['destination_port']}") not in asked]  # fmt: skip
         if silent:
             shown = ", ".join(f"{f['protocol']} {f['destination']}:{f['destination_port']}" for f in silent[:8])

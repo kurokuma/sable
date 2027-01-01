@@ -108,7 +108,7 @@ function arrived(jobs) {
 function offerRun(form) {
   const on = policy.execute_samples;
   const box = h("input", { type: "checkbox", disabled: !on });
-  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版のEXEだけで、外部へは通信しません。" :
+  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版のEXEだけです。外部へは通信せず、VMの中の模擬の相手が答えます。" :
     "静的解析だけを行います。投入した検体の実行は、この機器では承認されていません（sable execution allow）。");
   $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), note);
 }
@@ -243,7 +243,7 @@ function overview(r) {
   return h("div", { className: "stack" },
     x && !r.fixture_mode && h("p", { className: "panel note" }, "検体はVM内の記録を偽造できます。食い違いが見つからないことは、記録が本物である証拠にはなりません。"),
     x && h("section", { className: "panel counts" },
-      count("プロセス", r.behavior.filter((e) => e.action === "process_start").length, "behavior", "process"),
+      count("プロセス", r.behavior.filter((e) => e.action === "process_start" && !e.parameters.background).length, "behavior", "process"),
       count("ファイル操作", of("file"), "behavior", "file"), count("レジストリ操作", of("registry"), "behavior", "registry"),
       count("通信", r.network.length, "network"), count("画面", r.screenshots.length, "screens"),
       count("保存ファイル", saved(r).length, "files"), count("抽出した設定", found(r).length, "intel")),
@@ -274,7 +274,7 @@ function tree(r) {
   const branch = (parent) => started.filter((e) => parent === null ? !known.has(e.subject.parent_ref) : e.subject.parent_ref === parent)
     .map((e) => {
       const children = branch(e.subject.process_id);
-      return h("li", {}, e.subject.process_name, h("small", {}, `PID ${e.subject.process_id}`), children.length > 0 && h("ul", {}, children));
+      return h("li", {}, e.subject.process_name, h("small", {}, `PID ${e.subject.process_id}${e.parameters.background ? " · Windowsのサービス" : ""}`), children.length > 0 && h("ul", {}, children));
     });
   return started.length ? h("ul", { className: "tree" }, branch(null)) : empty("記録なし");
 }
@@ -366,8 +366,10 @@ function network(r) {
       ["DNS", q.name, q.type, m.answers.map((a) => a.value).join("、")])),
     ...f.http.map((x) => ["HTTP", x.host, `${x.method} ${x.uri}`, x.status ?? "応答なし"]),
     ...(f.tls ? [["TLS", f.tls.server_name, "", ""]] : [])]);
-  return h("div", { className: "stack" }, table([["種別", (f) => f.protocol.toUpperCase(), "w"],
-    ["宛先", (f) => `${f.destination}:${f.destination_port}`], ["送信", (f) => f.sent_text ?? f.sent_hex],
+  const peer = r.coverage.network_peer;
+  return h("div", { className: "stack" }, peer && peer.mode !== "none" && h("p", { className: "note" }, `通信相手: ${peer.note}。`),
+    table([["種別", (f) => f.protocol.toUpperCase(), "w"],
+    ["宛先", (f) => `${f.destination}:${f.destination_port}${f.relay ? "（実行部品の中継）" : ""}`], ["送信", (f) => f.sent_text ?? f.sent_hex],
     ["受信", (f) => f.received_text ?? f.received_hex], ["PID（推定）", (f) => f.related_process_id, "n"]], r.network, "通信の記録はありません"),
   asked.length ? h("h2", {}, "要求の内訳") : null,
   asked.length ? table([["種別", (x) => x[0], "w"], ["接続先", (x) => x[1]], ["要求", (x) => x[2]], ["結果", (x) => x[3]]], asked) : null);
@@ -395,11 +397,12 @@ function statics(r) {
 }
 
 function memory(r) {
-  if (!r.memory.length) return empty(r.execution ? "保存できたメモリはありません。強制終了したプロセスの分は残りません" : "メモリの記録はありません");
-  return h("div", { className: "stack" }, h("p", { className: "note" }, "プロセスの終了時に、書込み可能で空でない領域だけを保存したものです。"),
+  if (!r.memory.length) return empty(r.execution ? "保存できたメモリはありません。ほかのプロセスに強制終了されたものは残らないことがあります" : "メモリの記録はありません");
+  return h("div", { className: "stack" }, h("p", { className: "note" }, "プロセスが終わる時と時間切れの時に加え、書き込んだ内容を実行可能に変えた時、実行可能な領域を解放する時に写したものです。"),
     r.memory.map((m) => [h("h2", {}, `PID ${m.process_id}${m.complete ? "" : "（途中まで）"}`), table([
       ["番地", (p) => mono("0x" + p.address.toString(16)), "w"], ["大きさ", (p) => size(p.size), "n"], ["保護", (p) => mono(p.protect), "w"],
-      ["種類", (p) => p.image ? "実行ファイルの領域" : "確保したメモリ"]], m.pieces)]),
+      ["種類", (p) => p.image ? "実行ファイルの領域" : "確保したメモリ"],
+      ["写した時", (p) => ({ made_executable: "実行可能に変えた時", freed: "解放する時", stopped: "時間切れの時" })[p.when] ?? "終了時", "w"]], m.pieces)]),
     r.artifacts.some((a) => a.method.startsWith("memory:")) && panel("メモリから取り出したもの", h("ul", { className: "list" },
       r.artifacts.filter((a) => a.method.startsWith("memory:")).map((a) => h("li", {}, a.name, h("small", { className: "mono" }, `${size(a.size)} ${a.sha256}`))))));
 }
