@@ -1,0 +1,52 @@
+--- a/kernel/src/syscall.cpp
++++ b/kernel/src/syscall.cpp
+@@ -5,6 +5,7 @@
+ 
+ 
+ #include "syscall.hpp"
++#include "observe.hpp"  // SABLE, 2027-01-01
+ #include <unistd.h>
+ 
+ 
+@@ -211,6 +212,7 @@
+             for (int i = 0; i < 4; ++i) args[i] = c.arg(i);
+             began = std::chrono::steady_clock::now();
+         }
++        Observation seen(ssn, s.name, c);  // SABLE
+         const u32 bad_before = c.th ? std::exchange(c.th->bad_pointer, 0) : 0;  // of the service that called back to here
+         try {
+             r = s.fn(c);
+@@ -222,6 +224,7 @@
+             PN_INFO("[syscall] %s: access violation", s.name);
+             r = (ssn & 0x1000) ? 0 : st::ACCESS_VIOLATION;
+         }
++        seen.done(static_cast<u32>(r));  // SABLE
+         if (count) count_call(ssn, (std::chrono::steady_clock::now() - began).count());
+         if (slow) {
+             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+--- a/kernel/src/debug.cpp
++++ b/kernel/src/debug.cpp
+@@ -252,6 +252,7 @@
+ #include "debug.hpp"
+ #include "image.hpp"
+ #include "log.hpp"
++#include "observe.hpp"  // SABLE, 2027-01-01
+ #include "thread.hpp"
+ #include "vm.hpp"
+ 
+@@ -293,6 +294,7 @@
+         if (at == base || at >= end) continue;
+         g_sites[at] = {*gp<u8>(at), one};
+         put(at, 0xCC);
++        observe_point_set(one, at);  // SABLE
+     }
+ }
+ 
+@@ -312,6 +314,7 @@
+         s = it->second;
+     }
+     uc_pc(uc) = at;
++    if (!observe_point(s.name, at, uc)) return put(at, s.was), true;  // SABLE
+     logf("[trace] %d %s: rcx %llx rdx %llx r8 %llx r9 %llx", gettid(), s.name.c_str(), (unsigned long long)greg(uc, REG_RCX), (unsigned long long)greg(uc, REG_RDX),
+          (unsigned long long)greg(uc, REG_R8), (unsigned long long)greg(uc, REG_R9));
+     dump_state(uc, 0);

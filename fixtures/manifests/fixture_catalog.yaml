@@ -1,0 +1,236 @@
+# fixture allowlist。ここにないものは受け付けない。
+# PEのハッシュは再現ビルドが作る build/manifest.json、データのハッシュは gen_data.py が管理する。
+# F20は検体ではなく、ここにある検体を順に解析する試験（tests/dynamic/test_p6_e2e.py）
+schema_version: "1.0"
+fixtures:
+  - fixture_id: F00
+    name: basic_probe
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F00_basic_probe/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20, max_artifacts: 8}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F00_BASIC_PROBE_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+  - fixture_id: F01
+    name: static_pe_probe
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F01_static_pe_probe/main.c, src/F01_static_pe_probe/resource.rc, src/F01_static_pe_probe/marker.txt]
+    arches: [x64, x86, arm64]
+    profiles: [static]
+    expected:
+      exit_code: 0
+      stdout: "SABLE_FIXTURE_YARA_MARKER_7f3a91\r\nSABLE_F01_OK\r\n"
+      cleanup: vm_destroyed
+      static: {"section": ".fixture", "resource_id": 101, "resource_text": "SABLE_F01_RESOURCE_MARKER_V1", "imports": {"KERNEL32.dll": ["ExitProcess", "GetEnvironmentVariableA", "GetStdHandle", "WriteFile"]}, "yara": ["SABLE_Fixture_Marker"], "capa": ["query environment variable"]}
+  - fixture_id: F02
+    name: strings_probe
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F02_strings_probe/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static]
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F02_ASCII_MARKER\r\nSABLE_F02_DECODED_MARKER\r\nSABLE_F02_OK\r\n"
+      cleanup: vm_destroyed
+      static: {"ascii": "SABLE_F02_ASCII_MARKER", "wide": "SABLE_F02_WIDE_MARKER", "decoded": "SABLE_F02_DECODED_MARKER"}
+  - fixture_id: F04
+    name: ordinary_files
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F04_ordinary_files/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20, max_artifacts: 8}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F04_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+        - {category: file, action: create, object_ref: fixture_scope/marker.txt}
+        - {category: file, action: read, object_ref: fixture_scope/marker.txt}
+        - {category: file, action: modify, object_ref: fixture_scope/marker.txt}
+        - {category: file, action: delete, object_ref: fixture_scope/marker.txt}
+      required_order: [[file.create, file.read, file.modify, file.delete]]
+  - fixture_id: F05
+    name: ordinary_registry
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F05_ordinary_registry/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20, max_artifacts: 8}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F05_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+        - {category: registry, action: create, object_ref: HKCU/Software/SableFixture}
+        - {category: registry, action: write, object_ref: HKCU/Software/SableFixture}
+        - {category: registry, action: read, object_ref: HKCU/Software/SableFixture}
+        - {category: registry, action: delete, object_ref: HKCU/Software/SableFixture}
+  - fixture_id: F06
+    name: benign_child
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F06_benign_child/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20, max_artifacts: 8}
+    companions: [F00]
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F00_BASIC_PROBE_OK\r\nSABLE_F06_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+        - {category: process, action: create_child}
+  - fixture_id: F07
+    name: mock_network
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F07_mock_network/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20, max_artifacts: 8}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F07_DONE\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+        - {category: network, action: connect, object_ref: 192.0.2.10:8080}
+  - fixture_id: F16
+    name: safe_timeout
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F16_safe_timeout/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 5}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F16_WAITING\r\nSABLE_F16_OK\r\n"
+      cleanup: vm_destroyed
+  - fixture_id: F08
+    name: data_transform
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F08_data_transform/main.c, src/F08_data_transform/data.h]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 20}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F08_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+  - fixture_id: F13
+    name: debug_marker
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F13_debug_marker/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard, diagnostic]
+    points: [sable_point_begin, sable_point_value, sable_point_end]
+    limits: {wall_timeout_seconds: 20}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F13_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+  - fixture_id: F15
+    name: gui_probe
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F15_gui_probe/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 30}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F15_OK\r\n"
+      cleanup: vm_destroyed
+      required_actions:
+        - {category: process, action: start}
+        - {category: process, action: exit}
+  - fixture_id: F03
+    name: fixture_config
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      json: {path: data/config/F03.json, sha256: cb8c290fa5d9d5421ca5b92a44d9188dc70f4249974a0c75beea4b0e1b78bbcc}
+      binary: {path: data/config/F03.bin, sha256: f7523b36e74cd27b574b09b0455be0e85c157548bd09118ed81252fbf50da4ac}
+      duplicate: {path: data/config/F03.duplicate.bin, sha256: 4931981d3e42f0f248ae6052a040c3f2a73424fe087ad21419e8a17a9d763831}
+  - fixture_id: F09
+    name: container_data
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      zip: {path: data/containers/F09.zip, sha256: 22e1558fdaff4bf61591c6271d514a680d597099f4eacddb2e80f6de1fa35b01}
+  - fixture_id: F10
+    name: synthetic_behavior
+    fixture_kind: replay
+    source: [gen_data.py]
+    files:
+      full: {path: data/traces/F10.full.jsonl, sha256: 70e844d811eceab0ca5f3fb556f83b508e736533925d4438f0751d938fa5e79d}
+      incomplete: {path: data/traces/F10.incomplete.jsonl, sha256: 59995daa3c2733329a85ea37cdb2554c24f9eda54bbbc9e51a190e5d963c10c8}
+      no_api: {path: data/traces/F10.no_api.jsonl, sha256: ab1c0f3d191227a8f7ded6225581c7653fe7ab220aefa57e83588304f77b50f1}
+  - fixture_id: F14
+    name: replay_debug
+    fixture_kind: replay
+    source: [gen_data.py]
+    files:
+      full: {path: data/traces/F14.full.jsonl, sha256: 0bba27162892727835589d7268e67de772f04a48ed578d44b46836530105e8d1}
+      unsupported: {path: data/traces/F14.unsupported.jsonl, sha256: d46af593c344c4d18ba340d9c49caf81922c721ccf890b14130d1a9236aa7919}
+      invalid: {path: data/traces/F14.invalid.jsonl, sha256: ce566d3b4e5ce13a11a1e95b0c3ba61f8f0b2c3118fc61414a883a59b57bb75e}
+  - fixture_id: F11
+    name: synthetic_pcap
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      full: {path: data/pcap/F11.full.pcap, sha256: 01ef604bcaf5bb9b600c785e9a9e77f9bdf577836e1b32629bc1bcfa7b27f5e7}
+      quiet: {path: data/pcap/F11.quiet.pcap, sha256: 8c9ebc6d5a8d9ed2edf60d75112ced80d793b34c5f7a0e7c55d286516d657be0}
+      truncated: {path: data/pcap/F11.truncated.pcap, sha256: cf34386b650c41395131a2e6fa58cfddb73cee18ec1e8c958a3f5796b717faf6}
+  - fixture_id: F12
+    name: synthetic_memory
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      full: {path: data/memory/F12.full.bin, sha256: 1db26f36bc168b96ee31b5d93268c12642db01ae0e4d2e25cb4fe857ac44a26e}
+      partial: {path: data/memory/F12.partial.bin, sha256: a30950aebe0c75968dcc445ad792e272c0411f5d135a5ef0f9831b919df2a270}
+  - fixture_id: F17
+    name: report_pairs
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      a: {path: data/reports/F17.a.json, sha256: 9ef143c881aece06761746769e2b94af25da7bf70334d0ba10313925e9bb6452}
+      b: {path: data/reports/F17.b.json, sha256: 39b47e0ab847275fbe657216074147f3ac25dda8cb614d561377d14be8f39256}
+      c: {path: data/reports/F17.c.json, sha256: 1e8fdf401857287feb1e042658c3e15325e5a2fbb828fa4d4148e9242a43c3b9}
+      d: {path: data/reports/F17.d.json, sha256: c599ae30aa3746a6ede205e49c06e499ad1e5b09890cfb049cb7fdcf648530af}
+      e: {path: data/reports/F17.e.json, sha256: 091b5445970e33af0c57ed0ff76fc14b5b80fb753d46f9e1411adb1ff901162c}
+      f: {path: data/reports/F17.f.json, sha256: 2690ab601b1ac39db0a248daadb0d1a252e26c23c6df9a4a0701b3d71a4a3c82}
+  - fixture_id: F19
+    name: llm_evidence
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      evidence: {path: data/reports/F19.evidence.json, sha256: c0d93b2918436cd5143dc85ba51cd6ba6868f9c20fd6633395336538b5cb9ea8}
+  - fixture_id: F18
+    name: malformed_static
+    fixture_kind: static_data
+    source: [gen_data.py]
+    files:
+      truncated_pe: {path: data/malformed_static/truncated_pe.bin, sha256: a76e7b74c68e476a40a1b5227c85830b2d80c0a06f6f545628dbc776646cc480}
+      truncated_config: {path: data/malformed_static/truncated_config.bin, sha256: 027beb51d91f5d53ebd983d5e8988df97b811365d75a59ad1c0c3c221b6693e0}
+      partial_config: {path: data/malformed_static/partial_config.json, sha256: 3d4d302dce87be2192384947e419347a0f716e7ffd730a69406ccbd5b03c243f}
+      bad_json: {path: data/malformed_static/bad.json, sha256: e08f4c88ac837a2479faf6851b328b5f1f3868a852785403eb875d2fd60fb870}
+      truncated_zip: {path: data/malformed_static/truncated.zip, sha256: 529483759c2c734faaedf886cea5144c730696c608a45ac63a095367e68389f8}
+      markup: {path: data/malformed_static/markup.json, sha256: f9ffd2074b44d1df8bfed7c05f0c8de27bbeb6e9cdf5a3cc6f8d8e9af07ff001}

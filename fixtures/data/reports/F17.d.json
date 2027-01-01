@@ -1,0 +1,37 @@
+{
+ "fixture": true,
+ "source": "fixture_replay",
+ "name": "d",
+ "config": {
+  "fixture": true,
+  "fixture_id": "F03",
+  "family_candidate": "MockOtherFixture",
+  "CNCs": [
+   "https://other.example.invalid:8443/beacon-test"
+  ],
+  "campaign": "other-campaign-one",
+  "botnet": "other-fixture-only",
+  "version": "7.3-test",
+  "mutex": "OTHER_FIXTURE_MUTEX",
+  "user_agent": "OtherProbe/7.3",
+  "build": "synthetic-900",
+  "extra": {
+   "marker": "SAFE_FIXTURE_CONFIG_V1",
+   "purpose": "similarity_test_only"
+  }
+ },
+ "ioc": [
+  {
+   "type": "domain",
+   "value": "other.example.invalid",
+   "basis": "string",
+   "source": "d:string"
+  },
+  {
+   "type": "domain",
+   "value": "other.example.invalid",
+   "basis": "config",
+   "source": "d:config"
+  }
+ ]
+}

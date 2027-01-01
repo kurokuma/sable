@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SABLE</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+<a class="brand" href="#/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 12h5M8 15h8"/></svg>SABLE</a>
+<nav><a href="#/" data-nav="home">解析</a><a href="#/system" data-nav="system">環境</a></nav>
+<div id="lights"></div>
+</header>
+<div id="message" role="alert" hidden></div>
+
+<main id="home" hidden>
+<section class="panel intake" aria-labelledby="intake-title">
+<h1 id="intake-title">検体を投入</h1>
+<div class="tabs" role="tablist" id="ways">
+<button role="tab" type="button" data-way="file">ファイル</button>
+<button role="tab" type="button" data-way="url">URL</button>
+<button role="tab" type="button" data-way="fixture">登録済み検体</button>
+</div>
+<form id="way-file">
+<label class="drop" id="drop"><input id="picker" type="file" multiple>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v4h16v-4"/></svg>
+<strong>ここにドロップ、またはクリックして選択</strong><span id="drop-note"></span></label>
+<ul id="picked" hidden></ul>
+<div class="row"><label class="field grow">ZIPのパスワード<input id="zip-password" autocomplete="off" spellcheck="false" placeholder="暗号化ZIPの場合だけ。例: infected"></label>
+<button class="primary" id="send-file" disabled>解析する</button></div>
+<p class="note">静的解析だけを行い、実行はしません。暗号化ZIPは隔離したプロセスで展開し、中のファイルごとに解析します。</p>
+</form>
+<form id="way-url" hidden>
+<div class="row"><label class="field grow">検体のURL<input id="url" type="url" required spellcheck="false" autocomplete="off" placeholder="https://"></label>
+<label class="field">ZIPのパスワード<input id="url-password" autocomplete="off" spellcheck="false" placeholder="必要な場合だけ"></label>
+<button class="primary" id="send-url">取得して解析</button></div>
+<p class="note" id="url-note"></p>
+</form>
+<form id="way-fixture" hidden>
+<div class="row"><label class="field grow">検体<select id="fixture"></select></label>
+<label class="field">版<select id="variant"></select></label>
+<label class="field">解析方法<select id="profile"></select></label>
+<button class="primary">解析する</button></div>
+<p class="note">ソースから作った無害な検体です。VMで実行できるのは、この検体だけです。</p>
+</form>
+</section>
+<section aria-labelledby="jobs-title">
+<div class="bar"><h2 id="jobs-title">解析の一覧</h2>
+<div class="chips" id="states" role="group" aria-label="状態で絞る"></div>
+<button type="button" id="compare" disabled>比較する</button>
+<input id="job-search" type="search" maxlength="256" placeholder="名前・ハッシュ・設定・ルールで探す" aria-label="名前・ハッシュ・設定・ルールで探す"></div>
+<div class="panel flush"><table class="jobs"><thead><tr><th><span class="hide">比較に選ぶ</span></th><th>検体</th><th>投入元</th><th>解析</th><th>状態</th><th>開始</th><th>所要</th></tr></thead><tbody id="jobs"></tbody></table>
+<p class="empty" id="no-jobs" hidden></p></div>
+<button type="button" id="more" hidden>さらに表示</button>
+</section>
+</main>
+
+<main id="job" hidden>
+<a class="back" href="#/">解析の一覧</a>
+<div class="head"><div class="grow"><h1 id="name"></h1><p id="ident" class="mono"></p></div>
+<div class="actions" id="actions"></div></div>
+<div id="progress" class="panel" hidden></div>
+<div id="body" hidden>
+<div class="tabs sticky" role="tablist" id="tabs"></div>
+<div id="tab"></div>
+</div>
+</main>
+
+<main id="diff" hidden>
+<a class="back" href="#/">解析の一覧</a>
+<h1>比較</h1>
+<div id="diff-body" class="stack"></div>
+</main>
+
+<main id="system" hidden><h1>環境</h1><div id="health" class="grid"></div></main>
+
+<dialog id="ask"><form method="dialog"><p id="ask-text"></p><div class="row end"><button value="">やめる</button><button class="danger" value="yes">削除する</button></div></form></dialog>
+<script src="/app.js"></script>
+</body>
+</html>

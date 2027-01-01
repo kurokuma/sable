@@ -1,0 +1,532 @@
+// 使い捨てVMの中で唯一の管理プログラム (PID 1)。静的リンク。
+// fixtureディスクを読み、PocketNTを非特権・chrootで動かし、出力を一方向チャネルへ流して電源を切る。
+// ホストからの指示は読まない。形式は sable/runners/protocol.py と一致させる。
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/fanotify.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/reboot.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <zlib.h>
+
+enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY };
+enum { RUN, PROBE, HANG, FLOOD };
+#define CHUNK (32 << 10)
+#define GUEST_UID 1000
+#define SNAP 16384
+
+static int channel = -1;
+
+static void off(void) {
+    sync();
+    reboot(RB_AUTOBOOT);  // QEMUは -no-reboot なので終了する
+    for (;;) pause();
+}
+
+static void send_frame(uint8_t kind, const void *data, uint32_t size) {
+    uint8_t frame[8 + CHUNK];
+    frame[0] = 0x5A, frame[1] = kind, frame[2] = frame[3] = 0;
+    memcpy(frame + 4, &size, 4);
+    memcpy(frame + 8, data, size);
+    for (uint32_t at = 0; at < size + 8;) {
+        ssize_t n = write(channel, frame + at, size + 8 - at);
+        if (n < 0 && errno != EINTR && errno != EAGAIN) off();
+        if (n > 0) at += (uint32_t)n;
+    }
+}
+
+static void fail(const char *what) {
+    char text[160];
+    int n = snprintf(text, sizeof text, "%s: %s", what, strerror(errno));
+    if (channel >= 0) send_frame(ERROR_, text, (uint32_t)n);
+    sleep(1);
+    off();
+}
+
+static void need(int ok, const char *what) {
+    if (!ok) fail(what);
+}
+
+static void load_modules(void) {
+    char name[256];
+    FILE *list = fopen("/modules/order", "r");
+    while (list && fgets(name, sizeof name, list)) {
+        name[strcspn(name, "\n")] = 0;
+        int fd = open(name, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) syscall(SYS_finit_module, fd, "", 0), close(fd);
+    }
+    if (list) fclose(list);
+}
+
+static int read_line(const char *path, char *out, size_t size) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, out, size - 1);
+    if (fd >= 0) close(fd);
+    out[n > 0 ? n : 0] = 0;
+    out[strcspn(out, "\n")] = 0;
+    return n > 0;
+}
+
+// /sys/<klass>/*/<attribute> が value のデバイスを /dev に探す
+static int find_device(const char *klass, const char *attribute, const char *value, char *out, size_t size) {
+    for (int tries = 0; tries < 200; ++tries, usleep(20000)) {
+        DIR *d = opendir(klass);
+        for (struct dirent *e; d && (e = readdir(d));) {
+            char path[600], text[64];
+            snprintf(path, sizeof path, "%s/%s/%s", klass, e->d_name, attribute);
+            if (e->d_name[0] != '.' && read_line(path, text, sizeof text) && !strcmp(text, value)) {
+                if (strlen(e->d_name) > 40) continue;
+                snprintf(out, size, "/dev/%.40s", e->d_name);
+                closedir(d);
+                if (!access(out, F_OK)) return 1;
+                d = NULL;
+                break;
+            }
+        }
+        if (d) closedir(d);
+    }
+    return 0;
+}
+
+static void run_tool(const char *const argv[], const char *what) {
+    int status = 0;
+    pid_t pid = fork();
+    if (!pid) {
+        int null = open("/dev/null", O_RDWR);
+        dup2(null, 0), dup2(null, 1), dup2(null, 2);
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    need(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, what);
+}
+
+static void loopback(int mock) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct ifreq r = {0};
+    strcpy(r.ifr_name, "lo");
+    r.ifr_flags = IFF_UP | IFF_RUNNING;
+    ioctl(s, SIOCSIFFLAGS, &r);
+    if (mock) {  // 192.0.2.10 (TEST-NET-1) はVM内のloopbackにだけある
+        struct sockaddr_in *a = (struct sockaddr_in *)&r.ifr_addr;
+        strcpy(r.ifr_name, "lo:1");
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = inet_addr("192.0.2.10");
+        need(!ioctl(s, SIOCSIFADDR, &r), "mock address");
+    }
+    close(s);
+}
+
+// 固定応答だけを返すmock。受信内容は解釈しない。
+static void mock_service(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(8080), .sin_addr.s_addr = inet_addr("192.0.2.10")};
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    need(s >= 0 && !bind(s, (struct sockaddr *)&a, sizeof a) && !listen(s, 4), "mock service");
+    if (fork()) {
+        close(s);
+        return;
+    }
+    need(!setgid(GUEST_UID + 1) && !setuid(GUEST_UID + 1), "mock user");
+    for (int i = 0; i < 16; ++i) {
+        char buffer[64];
+        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC);
+        struct timeval limit = {3, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        if (c >= 0 && read(c, buffer, sizeof buffer) > 0 && write(c, "SABLE_MOCK_REPLY\n", 17) < 0) {}
+        close(c);
+    }
+    _exit(0);
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000ll + t.tv_nsec / 1000000;
+}
+
+static uint64_t now_ns(clockid_t clock) {
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void send_clock(uint64_t lost) {
+    uint64_t data[3] = {now_ns(CLOCK_MONOTONIC), now_ns(CLOCK_REALTIME), lost};
+    send_frame(CLOCK, data, sizeof data);
+}
+
+// VM内で唯一のネットワークであるloopbackを記録する。形式はpcap（ns精度、Ethernet）。
+static int capture(void) {
+    int s = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, htons(ETH_P_ALL)), on = 1, size = 4 << 20;
+    struct sockaddr_ll a = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = (int)if_nametoindex("lo")};
+    need(s >= 0 && !bind(s, (struct sockaddr *)&a, sizeof a) && !setsockopt(s, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on) &&
+             !setsockopt(s, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof size),
+         "packet capture");
+    uint32_t head[6] = {0xA1B23C4D, 2 | 4 << 16, 0, 0, SNAP, 1};
+    send_frame(PCAP, head, sizeof head);
+    return s;
+}
+
+static void forward_packets(int s) {
+    static uint8_t record[16 + SNAP];
+    for (int i = 0; i < 4096; ++i) {  // 通信が続いても時間上限の確認に戻る
+        struct sockaddr_ll from;
+        char control[128];
+        struct iovec v = {record + 16, SNAP};
+        struct msghdr m = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &v, .msg_iovlen = 1,
+                           .msg_control = control, .msg_controllen = sizeof control};
+        ssize_t n = recvmsg(s, &m, MSG_TRUNC);
+        if (n < 0) return;
+        if (from.sll_pkttype == PACKET_OUTGOING) continue;  // loopbackでは送信側と受信側で二度見える
+        struct timespec t = {0};
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS) memcpy(&t, CMSG_DATA(c), sizeof t);
+        uint32_t kept = n < SNAP ? (uint32_t)n : SNAP, head[4] = {(uint32_t)t.tv_sec, (uint32_t)t.tv_nsec, kept, (uint32_t)n};
+        memcpy(record, head, sizeof head);
+        send_frame(PCAP, record, 16 + kept);
+    }
+}
+
+static uint64_t packets_lost(int s) {
+    struct tpacket_stats st = {0};
+    socklen_t size = sizeof st;
+    return getsockopt(s, SOL_PACKET, PACKET_STATISTICS, &st, &size) ? ~0ull : st.tp_drops;
+}
+
+// ホストから見えるはずのないものが見えないことをゲスト側から確かめる（検体なし）
+static void probe(const char *scratch) {
+    char text[4096];
+    int at = 0, interfaces = 0, foreign = 0, links = 0;
+    DIR *d = opendir("/sys/class/net");
+    for (struct dirent *e; d && (e = readdir(d));)
+        if (e->d_name[0] != '.' && strcmp(e->d_name, "lo")) ++interfaces;
+    if (d) closedir(d);
+    FILE *f = fopen("/proc/net/route", "r");
+    while (f && fgets(text, sizeof text, f)) ++links;
+    if (f) fclose(f);
+    f = fopen("/proc/mounts", "r");
+    while (f && fgets(text, sizeof text, f))
+        if (strstr(text, "9p") || strstr(text, "virtiofs") || strstr(text, "nfs")) ++foreign;
+    if (f) fclose(f);
+    int marker_before = !access("/scratch/marker", F_OK);
+    int fd = open("/scratch/marker", O_CREAT | O_WRONLY, 0600);
+    int written = fd >= 0 && write(fd, "x", 1) == 1;
+    close(fd);
+    char disk[64] = "";
+    int fixture_writable = 0;
+    if (find_device("/sys/block", "serial", "fixture", disk, sizeof disk)) {
+        fd = open(disk, O_WRONLY);
+        fixture_writable = fd >= 0 && pwrite(fd, "x", 1, 0) == 1 && !fsync(fd);
+        if (fd >= 0) close(fd);
+    }
+    at = snprintf(text, sizeof text,
+                  "{\"interfaces\":%d,\"routes\":%d,\"host_mounts\":%d,\"scratch_marker_before\":%d,\"scratch_written\":%d,"
+                  "\"fixture_writable\":%d,\"scratch\":\"%s\"}",
+                  interfaces, links > 1 ? links - 1 : 0, foreign, marker_before, written, fixture_writable, scratch);
+    send_frame(OUT, text, (uint32_t)at);
+}
+
+static void finish(uint32_t code, uint32_t timed_out) {
+    uint32_t data[2] = {code, timed_out};
+    send_frame(EXITED, data, sizeof data);
+    sleep(1);
+    off();
+}
+
+static void copy_file(int disk, const char *name, uint32_t offset, uint32_t size) {
+    char path[128], buffer[4096];
+    snprintf(path, sizeof path, "/vm/rootfs/sable/%.31s", name);
+    int out = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0755);
+    need(out >= 0, "fixture copy");
+    while (size) {
+        ssize_t n = pread(disk, buffer, size < sizeof buffer ? size : sizeof buffer, offset);
+        need(n > 0 && write(out, buffer, (size_t)n) == n, "fixture copy");
+        offset += (uint32_t)n, size -= (uint32_t)n;
+    }
+    close(out);
+}
+
+static void device(const char *name, int major_, int minor_) {
+    char path[64];
+    snprintf(path, sizeof path, "/vm/dev/%s", name);
+    need(!mknod(path, S_IFCHR | 0666, makedev(major_, minor_)) && !chmod(path, 0666), "device");
+}
+
+static void prepare_root(void) {
+    char base[64];
+    need(find_device("/sys/block", "serial", "base", base, sizeof base), "base disk");
+    need(!mount(base, "/base", "squashfs", MS_RDONLY | MS_NODEV | MS_NOSUID, NULL), "base mount");
+    need(!mkdir("/scratch/upper", 0755) && !mkdir("/scratch/work", 0755), "scratch");
+    need(!mount("overlay", "/vm", "overlay", MS_NODEV | MS_NOSUID, "lowerdir=/base,upperdir=/scratch/upper,workdir=/scratch/work"),
+         "overlay");
+    const char *dirs[] = {"/vm/proc", "/vm/dev", "/vm/tmp", "/vm/out", "/vm/rootfs/sable"};
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; ++i) need(!mkdir(dirs[i], 0755) || errno == EEXIST, "directories");
+    need(!mount("proc", "/vm/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL), "proc");
+    need(!mount("tmpfs", "/vm/dev", "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=755,size=64k"), "dev");
+    device("null", 1, 3), device("zero", 1, 5), device("full", 1, 7), device("random", 1, 8), device("urandom", 1, 9);
+    need(!mkdir("/vm/dev/shm", 01777) && !mount("tmpfs", "/vm/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=50%"), "shm");
+    need(!chown("/vm/out", GUEST_UID, GUEST_UID) && !chown("/vm/tmp", GUEST_UID, GUEST_UID), "owners");
+}
+
+// 観測できる関数。名前はここに固定し、ホストからは番号だけを受け取る。protocol.py の POINTS と一致させる。
+static const char *const POINTS[] = {"sable_point_begin", "sable_point_value", "sable_point_end"};
+enum { POINT_COUNT = sizeof POINTS / sizeof *POINTS, POINT_SHIFT = 8 };
+
+static void program(const char *name, int out, int err, unsigned processes, uint32_t points) {
+    char path[64], places[256] = "POCKETNT_BREAK=";
+    struct rlimit p = {processes, processes}, none = {0, 0};
+    char *env[] = {"HOME=/tmp", "TMPDIR=/tmp", "PATH=/", "POCKETNT_NTTRACE=all", "POCKETNT_LOGTIME=1",
+                   "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory",
+                   "POCKETNT_SCREEN=/out/screen.bmp", "POCKETNT_SCREEN_SIZE=1024x768", "POCKETNT_GPU=0", points ? places : NULL, NULL};
+    snprintf(path, sizeof path, "C:\\sable\\%s", name);
+    for (unsigned i = 0; i < POINT_COUNT; ++i) {
+        size_t used = strlen(places);
+        if (!(points >> i & 1)) continue;
+        snprintf(places + used, sizeof places - used, "%s%s+%s", places[used - 1] == '=' ? "" : ",", name, POINTS[i]);
+        for (char *c = places + used; *c && *c != '+'; ++c) *c = (char)tolower((unsigned char)*c);
+    }
+    char *argv[] = {"/sable-runtime", "--root", "/rootfs", "--log", "/out/trace.log", "-v", path, NULL};
+    int null = open("/vm/dev/null", O_RDONLY);
+    setsid();
+    dup2(null, 0), dup2(out, 1), dup2(err, 2);
+    if (chroot("/vm") || chdir("/") || setrlimit(RLIMIT_CORE, &none) || setgroups(0, NULL) ||
+        setresgid(GUEST_UID, GUEST_UID, GUEST_UID) || setresuid(GUEST_UID, GUEST_UID, GUEST_UID) ||
+        setrlimit(RLIMIT_NPROC, &p) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        _exit(126);
+    close_range(3, ~0u, 0);
+    execve(argv[0], argv, env);
+    _exit(127);
+}
+
+static void forward_file(const char *path, int *fd, uint8_t kind, char *buffer, int rounds) {
+    if (*fd < 0) *fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    ssize_t n;
+    for (; *fd >= 0 && rounds && (n = read(*fd, buffer, CHUNK)) > 0; --rounds) send_frame(kind, buffer, (uint32_t)n);
+}
+
+enum { MAX_FILES = 64, MAX_FILE = 1 << 20, MAX_FILES_TOTAL = 4 << 20 };
+
+// Windowsのドライブで、書込み用に開かれて閉じられたファイルをカーネルに知らせてもらう。削除された後でも内容を読める。
+static int watch_files(void) {
+    int f = fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF, O_RDONLY | O_CLOEXEC | O_NOATIME | O_LARGEFILE);
+    need(f >= 0 && !fanotify_mark(f, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CLOSE_WRITE, AT_FDCWD, "/vm"), "file watch");
+    return f;
+}
+
+// 一件は {時刻 ns, パスの長さ, 元の大きさ, 送る大きさ}、パス、内容。パスの長さ0は、上限か取りこぼしで途中までという印。
+static void forward_files(int watch) {
+    static uint32_t count, total;
+    static uint8_t content[MAX_FILE];
+    char events[4096] __attribute__((aligned(8)));
+    for (ssize_t n; (n = read(watch, events, sizeof events)) > 0;)
+        for (struct fanotify_event_metadata *e = (void *)events; FAN_EVENT_OK(e, n); e = FAN_EVENT_NEXT(e, n)) {
+            char link[32], path[1024];
+            uint8_t head[20] = {0};
+            uint64_t at = now_ns(CLOCK_MONOTONIC);
+            struct stat st;
+            memcpy(head, &at, 8);
+            if (count > MAX_FILES) {
+                if (e->fd >= 0) close(e->fd);
+                continue;
+            }
+            if (e->mask & FAN_Q_OVERFLOW || e->fd < 0) {
+                send_frame(FILES, head, sizeof head);
+                continue;
+            }
+            snprintf(link, sizeof link, "/proc/self/fd/%d", e->fd);
+            ssize_t length = readlink(link, path, sizeof path);
+            if (length > 11 && !memcmp(path, "/vm/rootfs/", 11) && !fstat(e->fd, &st) && S_ISREG(st.st_mode) && st.st_size) {
+                uint32_t size = 0;
+                for (ssize_t r; size < MAX_FILE && (r = pread(e->fd, content + size, MAX_FILE - size, size)) > 0;) size += (uint32_t)r;
+                uint32_t sizes[3] = {(uint32_t)length - 10, st.st_size > 0xFFFFFFFFll ? ~0u : (uint32_t)st.st_size, size};
+                if (count == MAX_FILES || total + size > MAX_FILES_TOTAL || length == sizeof path) {
+                    send_frame(FILES, head, sizeof head);
+                    count = MAX_FILES + 1;
+                } else {
+                    memcpy(head + 8, sizes, 12);
+                    send_frame(FILES, head, sizeof head), send_frame(FILES, path + 10, sizes[0]);
+                    for (uint32_t i = 0; i < size; i += CHUNK) send_frame(FILES, content + i, size - i < CHUNK ? size - i : CHUNK);
+                    ++count, total += size;
+                }
+            }
+            close(e->fd);
+        }
+}
+
+// 終了したプロセスが残したメモリの記録。一件ごとに長さを前に付ける。長さ0は、上限で送れなかったものがある印。
+static void forward_memory(char *buffer) {
+    uint32_t left = 4 << 20;
+    DIR *d = opendir("/vm/out");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        struct stat st;
+        if (strncmp(e->d_name, "memory.", 7)) continue;
+        int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size) {
+            uint32_t size = st.st_size > left ? 0 : (uint32_t)st.st_size;
+            send_frame(MEMORY, &size, sizeof size);
+            left -= size;
+            for (ssize_t n; size && (n = read(fd, buffer, size < CHUNK ? size : CHUNK)) > 0; size -= (uint32_t)n)
+                send_frame(MEMORY, buffer, (uint32_t)n);
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (d) closedir(d);
+}
+
+enum { MAX_FRAMES = 60, MAX_SCREEN = 4 << 20, MAX_SIDE = 2048, INTERVAL_MS = 300 };
+
+// 実行部品は画面が変わるたびに新しいBMP（上から下、32bit）へ置き換える。変わった画面だけをRGBにして縮めて送る。
+// 上限に達したら大きさ0の記録を一つ送り、以後は送らない。受け手はこれで、記録が途中までだと分かる。
+static void forward_screen(int last) {
+    static uint8_t bmp[54 + MAX_SIDE * 4 * 1024], rows[(MAX_SIDE * 3 + 1) * 1024], packed[2 << 20];
+    static struct timespec seen;
+    static int64_t sent_at = -INTERVAL_MS;
+    static uint32_t total, frames, previous;
+    struct stat st;
+    if (frames > MAX_FRAMES || (!last && now_ms() - sent_at < INTERVAL_MS)) return;
+    int fd = open("/vm/out/screen.bmp", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    ssize_t size = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_mtim.tv_sec != seen.tv_sec || st.st_mtim.tv_nsec != seen.tv_nsec)) {
+        seen = st.st_mtim;
+        size = 0;
+        for (ssize_t n; (size_t)size < sizeof bmp && (n = read(fd, bmp + size, sizeof bmp - (size_t)size)) > 0;) size += n;
+    }
+    close(fd);
+    if (size < 54) return;
+    int32_t width, height;
+    memcpy(&width, bmp + 18, 4), memcpy(&height, bmp + 22, 4);
+    if (width <= 0 || width > MAX_SIDE || height >= 0 || height < -1024 || size != 54 + (ssize_t)width * -height * 4) return;
+    height = -height;
+    uint8_t *to = rows;
+    const uint8_t *from = bmp + 54;
+    for (int y = 0; y < height; ++y) {
+        *to++ = 0;
+        for (int x = 0; x < width; ++x, from += 4) *to++ = from[2], *to++ = from[1], *to++ = from[0];
+    }
+    uint32_t length = (uint32_t)(to - rows), check = (uint32_t)crc32(0, rows, length);
+    if (frames && check == previous) return;
+    uLongf small = sizeof packed;
+    if (frames == MAX_FRAMES || compress2(packed, &small, rows, length, 1) != Z_OK || total + small > MAX_SCREEN)
+        small = 0, frames = MAX_FRAMES;
+    uint64_t at = (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec;
+    at = now_ns(CLOCK_MONOTONIC) - (now_ns(CLOCK_REALTIME) - at);  // ファイルの時刻を、他の記録と同じ時計へ
+    uint8_t head[20];
+    uint32_t sizes[3] = {(uint32_t)width, (uint32_t)height, (uint32_t)small};
+    memcpy(head, &at, 8), memcpy(head + 8, sizes, 12);
+    send_frame(SCREEN, head, sizeof head);
+    for (uint32_t i = 0; i < small; i += CHUNK) send_frame(SCREEN, packed + i, small - i < CHUNK ? (uint32_t)small - i : CHUNK);
+    previous = check, total += (uint32_t)small, ++frames, sent_at = now_ms();
+}
+
+int main(void) {
+    struct {
+        char magic[8];
+        uint32_t mode, flags, seconds, count;
+    } head;
+    struct {
+        char name[32];
+        uint32_t offset, size;
+    } files[4];
+    static char buffer[CHUNK];
+    char path[64], scratch[64];
+
+    mount("proc", "/proc", "proc", 0, NULL);
+    mount("sysfs", "/sys", "sysfs", MS_RDONLY, NULL);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    load_modules();
+    if (!find_device("/sys/class/virtio-ports", "name", "sable.obs", path, sizeof path)) off();
+    channel = open(path, O_WRONLY | O_CLOEXEC);
+    if (channel < 0) off();
+
+    need(find_device("/sys/block", "serial", "fixture", path, sizeof path), "fixture disk");
+    int disk = open(path, O_RDONLY | O_CLOEXEC);
+    need(disk >= 0 && pread(disk, &head, sizeof head, 0) == sizeof head && !memcmp(head.magic, "SABLEFX1", 8) && head.count <= 4 &&
+             pread(disk, files, sizeof files, sizeof head) == sizeof files,
+         "fixture header");
+
+    need(find_device("/sys/block", "serial", "scratch", scratch, sizeof scratch), "scratch disk");
+    const char *mkfs[] = {"/sbin/mke2fs", "-q", "-F", "-t", "ext4", "-O", "^has_journal", scratch, NULL};
+    run_tool(mkfs, "scratch format");
+    need(!mount(scratch, "/scratch", "ext4", MS_NODEV | MS_NOSUID, NULL), "scratch mount");
+    loopback(head.flags & 1);
+
+    if (head.mode != RUN) {
+        send_frame(READY, "", 0);
+        if (head.mode == PROBE) probe(scratch), finish(0, 0);
+        if (head.mode == FLOOD) memset(buffer, 'A', sizeof buffer);
+        for (;;) head.mode == FLOOD ? send_frame(OUT, buffer, sizeof buffer) : (void)sleep(1);
+    }
+
+    need(head.count > 0, "no program");
+    need(!(head.flags & ~1u & 0xff) && !(head.flags >> POINT_SHIFT >> POINT_COUNT), "flags");
+    prepare_root();
+    for (uint32_t i = 0; i < head.count; ++i) {
+        files[i].name[31] = 0;
+        need(!strchr(files[i].name, '/') && files[i].name[0] != '.' && files[i].size <= 1 << 20, "fixture entry");
+        copy_file(disk, files[i].name, files[i].offset, files[i].size);
+    }
+    int packets = capture(), files_written = watch_files();
+    if (head.flags & 1) mock_service();
+
+    int out[2], err[2], trace = -1, events = -1, status = 0, ended = 0;
+    need(!pipe2(out, O_CLOEXEC | O_NONBLOCK) && !pipe2(err, O_CLOEXEC | O_NONBLOCK), "pipes");
+    fcntl(out[1], F_SETFL, 0), fcntl(err[1], F_SETFL, 0);
+    send_clock(0);
+    send_frame(READY, "", 0);
+    int64_t deadline = now_ms() + head.seconds * 1000ll;
+    pid_t pid = fork();
+    need(pid >= 0, "fork");
+    if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags >> POINT_SHIFT);
+    close(out[1]), close(err[1]);
+    while (!ended && now_ms() < deadline) {
+        struct pollfd p[3] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}, {files_written, POLLIN, 0}};
+        poll(p, 3, 50);
+        forward_files(files_written);
+        for (int i = 0; i < 2; ++i)
+            for (ssize_t n; (n = read(p[i].fd, buffer, CHUNK)) > 0;) send_frame(i ? ERR : OUT, buffer, (uint32_t)n);
+        forward_file("/vm/out/events.jsonl", &events, EVENTS, buffer, 64);
+        forward_file("/vm/out/trace.log", &trace, TRACE, buffer, 64);
+        forward_packets(packets);
+        forward_screen(0);
+        for (pid_t w; (w = waitpid(-1, &status, WNOHANG)) > 0;)
+            if (w == pid) {
+                ended = 1;
+                break;
+            }
+    }
+    kill(-1, SIGKILL);
+    for (int i = 0; i < 2; ++i)
+        for (ssize_t n; (n = read(i ? err[0] : out[0], buffer, CHUNK)) > 0;) send_frame(i ? ERR : OUT, buffer, (uint32_t)n);
+    // 全プロセスを止めた後なので、ファイルはもう伸びない
+    forward_file("/vm/out/events.jsonl", &events, EVENTS, buffer, -1);
+    forward_packets(packets);
+    forward_files(files_written);
+    forward_screen(1);
+    forward_memory(buffer);
+    send_clock(packets_lost(packets));
+    forward_file("/vm/out/trace.log", &trace, TRACE, buffer, -1);
+    finish(ended ? (WIFEXITED(status) ? (uint32_t)WEXITSTATUS(status) : 0x80000000u | (uint32_t)WTERMSIG(status)) : 0, !ended);
+}

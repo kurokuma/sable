@@ -1,0 +1,38 @@
+%YAML 1.1
+---
+# 記録済みパケットの解析専用。ファイルには何も書かず、結果は標準出力へだけ出す。
+vars:
+  address-groups: {HOME_NET: "any", EXTERNAL_NET: "any"}
+default-log-dir: /proc/self/fd
+classification-file: /dev/null
+reference-config-file: /dev/null
+threshold-file: /dev/null
+stats: {enabled: yes, interval: 3600}
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: /dev/stdout
+      types:
+        - alert
+        - stats: {totals: yes, threads: no}
+logging:
+  default-log-level: error
+  outputs:
+    - console: {enabled: no}
+    - file: {enabled: no}
+unix-command: {enabled: no}
+app-layer:
+  protocols:
+    http: {enabled: yes, libhtp: {default-config: {personality: IDS, request-body-limit: 64kb, response-body-limit: 64kb}}}
+    dns:
+      udp: {enabled: yes, detection-ports: {dp: 53}}
+      tcp: {enabled: yes, detection-ports: {dp: 53}}
+    tls: {enabled: yes, detection-ports: {dp: 443}}
+flow: {memcap: 32mb, hash-size: 4096, prealloc: 256}
+stream: {memcap: 32mb, checksum-validation: no, reassembly: {memcap: 32mb, depth: 1mb}}
+defrag: {memcap: 16mb, hash-size: 4096, max-frags: 4096, prealloc: yes}
+host: {memcap: 8mb, hash-size: 1024, prealloc: 64}
+detect: {profile: low}
+mpm-algo: ac
+spm-algo: bm

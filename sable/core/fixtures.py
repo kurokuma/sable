@@ -1,0 +1,230 @@
+"""fixture allowlist。ここに登録されたハッシュ以外は受け付けない。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import Field, model_validator
+
+from .models import Limits, Model, Profile, Sha256
+
+MAX_FIXTURE_BYTES = 1 << 20
+
+
+class FixtureError(Exception):
+    """照合に失敗した。理由は利用者に見せてよい文言にする。"""
+
+
+class RequiredAction(Model):
+    category: str
+    action: str
+    object_ref: str | None = None
+
+
+class Expected(Model):
+    exit_code: int | None = None
+    stdout: str | None = None
+    required_actions: list[RequiredAction] = []
+    required_order: list[list[str]] = []
+    must_not: list[str] = ["host_filesystem_write", "external_network", "out_of_scope_file_write"]
+    cleanup: Literal["vm_destroyed", "not_applicable"] = "not_applicable"
+    static: dict[str, Any] = {}
+
+
+class DataFile(Model):
+    path: str
+    sha256: Sha256
+
+
+class Fixture(Model):
+    fixture_id: str = Field(pattern=r"^F\d{2}$")
+    name: str
+    fixture_kind: Literal["benign_pe", "static_data", "replay"]
+    synthetic: Literal[True] = True
+    source: list[str] = Field(min_length=1)
+    """来歴。fixtures/ からの相対パスで、ビルドに使ったソースまたは生成器。"""
+    arches: list[str] = []
+    """PEのビルド対象。ハッシュはbuild manifestから引く。"""
+    files: dict[str, DataFile] = {}
+    """リポジトリに置く非実行データ。"""
+    profiles: list[Profile] = [Profile.static]
+    limits: Limits = Limits()
+    companions: list[str] = []
+    points: list[Literal["sable_point_begin", "sable_point_value", "sable_point_end"]] = []
+    """diagnosticで観測してよい公開関数。"""
+    expected: Expected = Expected()
+
+    @model_validator(mode="after")
+    def _shape(self) -> Fixture:
+        if self.fixture_kind == "benign_pe":
+            if self.files or not self.arches:
+                raise ValueError("PEはarchesだけを持つ。ハッシュはbuild manifestが持つ")
+        elif self.arches or not self.files:
+            raise ValueError("データfixtureにはfilesだけが必要")
+        elif any(p.dynamic for p in self.profiles):
+            raise ValueError("非PE fixtureは動的実行できない")
+        if bool(self.points) != (Profile.diagnostic in self.profiles):
+            raise ValueError("diagnosticと観測点は対で登録する")
+        return self
+
+    @property
+    def variants(self) -> list[str]:
+        return self.arches or list(self.files)
+
+
+class Catalog(Model):
+    schema_version: Literal["1.0"]
+    fixtures: list[Fixture]
+
+    @model_validator(mode="after")
+    def _unique(self) -> Catalog:
+        ids = [f.fixture_id for f in self.fixtures]
+        if len(ids) != len(set(ids)):
+            raise ValueError("fixture_idが重複している")
+        return self
+
+
+class BuiltFile(Model):
+    file: str
+    sha256: Sha256
+    size: int
+    arch: str
+
+
+class BuildManifest(Model):
+    schema_version: Literal["1.0"]
+    toolchain: str
+    flags: list[str]
+    sources: dict[str, Sha256]
+    artifacts: dict[str, BuiltFile]
+
+
+class Resolved(Model):
+    fixture: Fixture
+    variant: str
+    path: Path
+    sha256: Sha256
+    size: int
+
+    @property
+    def kind(self) -> str:
+        return self.fixture.fixture_kind
+
+    @property
+    def name(self) -> str:
+        return self.fixture.name
+
+    @property
+    def limits(self) -> Limits:
+        return self.fixture.limits
+
+    @property
+    def profiles(self) -> list[Profile]:
+        return self.fixture.profiles
+
+    def read(self) -> bytes:
+        """照合した内容そのものを返す。確認後の差替えを避けるため読込みは一度だけ。"""
+        return _read_verified(self.path, self.sha256)
+
+
+UPLOAD = "UPLOAD"  # fixture_idの形式に合わないので、allowlistに登録されることはない
+MAX_UPLOAD_BYTES = 32 << 20
+
+
+class Uploaded:
+    """利用者が投入した検体。静的解析だけに使い、VMへ渡す経路を持たない。"""
+
+    variant, kind = "file", "upload"
+    profiles = [Profile.static]
+    limits = Limits()
+
+    def __init__(self, name: str, data: bytes, source: Literal["upload", "archive", "url"], origin: str = "") -> None:
+        self.name, self.source, self.origin = name[:512], source, origin[:4096]
+        self.sha256, self.size = sha256(data), len(data)
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def source_digest(data: bytes) -> str:
+    """改行コードの差（WindowsとLinuxのcheckout）で来歴が変わらないようにする。"""
+    return sha256(data.replace(b"\r\n", b"\n"))
+
+
+def _read_verified(path: Path, digest: str) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise FixtureError(f"fixtureがない、または通常ファイルではない: {path.name}")
+    with path.open("rb") as f:
+        data = f.read(MAX_FIXTURE_BYTES + 1)
+    if len(data) > MAX_FIXTURE_BYTES:
+        raise FixtureError("fixtureのサイズ上限を超えている")
+    if sha256(data) != digest:
+        raise FixtureError("fixtureのハッシュが登録値と一致しない")
+    return data
+
+
+class Allowlist:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        catalog_path = self.root / "manifests" / "fixture_catalog.yaml"
+        raw = catalog_path.read_bytes()
+        self.digest = source_digest(raw)
+        self.catalog = Catalog.model_validate(yaml.safe_load(raw))
+        self.by_id = {f.fixture_id: f for f in self.catalog.fixtures}
+        build = self.root / "build" / "manifest.json"
+        self.build = BuildManifest.model_validate(json.loads(build.read_bytes())) if build.is_file() else None
+
+    def _inside(self, relative: str) -> Path:
+        path = self.root / relative
+        if not path.resolve().is_relative_to(self.root):
+            raise FixtureError("fixtureディレクトリの外を参照している")
+        return path
+
+    def resolve(self, fixture_id: str, variant: str | None = None) -> Resolved:
+        fixture = self.by_id.get(fixture_id)
+        if fixture is None:
+            raise FixtureError(f"未登録のfixture: {fixture_id}")
+        variant = variant or fixture.variants[0]
+        if variant not in fixture.variants:
+            raise FixtureError(f"{fixture_id}に{variant}版はない")
+        if fixture.fixture_kind != "benign_pe":
+            entry = fixture.files[variant]
+            path, digest = self._inside(entry.path), entry.sha256
+        else:
+            if self.build is None:
+                raise FixtureError("build manifestがない。fixtures/build.pyでビルドする")
+            self._check_sources(fixture)
+            built = self.build.artifacts.get(f"{fixture_id}:{variant}")
+            if built is None or built.arch != variant:
+                raise FixtureError(f"{fixture_id}:{variant}のビルド来歴がない")
+            path, digest = self._inside("build/" + built.file), built.sha256
+        size = len(_read_verified(path, digest))
+        return Resolved(fixture=fixture, variant=variant, path=path, sha256=digest, size=size)
+
+    def _check_sources(self, fixture: Fixture) -> None:
+        """現在のソースから作られたビルドか。古い成果物や別ソースを弾く。"""
+        assert self.build is not None
+        for name in fixture.source:
+            recorded = self.build.sources.get(name)
+            if recorded is None or source_digest(self._inside(name).read_bytes()) != recorded:
+                raise FixtureError(f"ソースとbuild manifestが一致しない: {name}")
+
+    def lookup_sha256(self, digest: str) -> Resolved:
+        for fixture in self.catalog.fixtures:
+            for variant in fixture.variants:
+                try:
+                    found = self.resolve(fixture.fixture_id, variant)
+                except FixtureError:
+                    continue
+                if found.sha256 == digest:
+                    return found
+        raise FixtureError("未登録のハッシュ。任意バイナリは受け付けない")

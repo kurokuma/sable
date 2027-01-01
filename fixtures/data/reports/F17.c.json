@@ -1,0 +1,37 @@
+{
+ "fixture": true,
+ "source": "fixture_replay",
+ "name": "c",
+ "config": {
+  "fixture": true,
+  "fixture_id": "F03",
+  "family_candidate": "MockResearchFixture",
+  "CNCs": [
+   "https://config.example.invalid:443/demo"
+  ],
+  "campaign": "fixture-campaign-beta",
+  "botnet": "fixture-only",
+  "version": "1.1-test",
+  "mutex": "FIXTURE_MARKER_MUTEX",
+  "user_agent": "FixtureProbe/1.0",
+  "build": "synthetic-001",
+  "extra": {
+   "marker": "SAFE_FIXTURE_CONFIG_V1",
+   "purpose": "parser_test_only"
+  }
+ },
+ "ioc": [
+  {
+   "type": "domain",
+   "value": "config.example.invalid",
+   "basis": "string",
+   "source": "c:string"
+  },
+  {
+   "type": "domain",
+   "value": "config.example.invalid",
+   "basis": "config",
+   "source": "c:config"
+  }
+ ]
+}

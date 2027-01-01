@@ -1,0 +1,4 @@
+# fixture専用。無害な合成パケットとの照合だけを目的とし、現実の脅威の検知には使わない。
+alert dns any any -> any any (msg:"SABLE_Fixture_DNS_Marker"; dns.query; content:"fixture.example.invalid"; nocase; sid:9000001; rev:1;)
+alert http any any -> any any (msg:"SABLE_Fixture_HTTP_Marker"; flow:established,to_server; http.user_agent; content:"FixtureProbe/1.0"; sid:9000002; rev:1;)
+alert http any any -> any any (msg:"SABLE_Fixture_Absent_Marker"; flow:established,to_server; http.uri; content:"/never-requested"; sid:9000003; rev:1;)

@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sable-sandbox"
+version = "0.1.0"
+description = "使い捨てVMを実行境界とする軽量なWindows PE解析基盤"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "SABLE contributors"}]
+dependencies = ["pydantic>=2.10,<3", "PyYAML>=6,<7", "pefile>=2024.8.26", "yara-python>=4.5,<5",
+                "pyzipper>=0.4,<0.5"]
+
+[project.optional-dependencies]
+web = ["fastapi>=0.115", "uvicorn>=0.32"]
+capa = ["flare-capa==10.0.0"]
+floss = ["flare-floss==3.2.0"]
+dev = ["pytest>=9", "pytest-xdist>=3.6", "httpx>=0.28", "stix2>=3.0.1,<4", "ruff>=0.17", "mypy>=2", "types-PyYAML"]
+
+[project.scripts]
+sable = "sable.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sable*"]
+
+[tool.setuptools.package-data]
+"sable" = ["rules/*"]
+"sable.web" = ["static/*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101", "S603"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"fixtures/*" = ["S"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["sable"]
+
+[[tool.mypy.overrides]]
+module = ["pefile", "yara", "capa.*", "floss.*", "vivisect.*", "viv_utils.*", "pyzipper"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["slow: capaやビルドなど時間のかかる試験"]

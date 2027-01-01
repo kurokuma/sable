@@ -1,0 +1,84 @@
+"""ゲストからホストへの一方向フレーム。内容は不信頼で、長さと種類だけを解釈する。"""
+
+from __future__ import annotations
+
+import struct
+from collections.abc import Iterable
+from enum import IntEnum
+
+HEADER = struct.Struct("<BBHI")
+MAGIC = 0x5A
+MAX_PAYLOAD = 64 << 10
+
+
+class Kind(IntEnum):
+    READY = 1
+    STDOUT = 2
+    STDERR = 3
+    TRACE = 4
+    EXIT = 5
+    ERROR = 6
+    EVENTS = 7
+    PCAP = 8
+    CLOCK = 9
+    SCREEN = 10
+    FILES = 11
+    MEMORY = 12
+
+
+# 単調時計と実時刻（ともにns）、取りこぼしたパケット数。READYの直前と終了時に送る
+CLOCK = struct.Struct("<QQQ")
+
+
+class ProtocolError(Exception):
+    pass
+
+
+class Decoder:
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+
+    def feed(self, data: bytes) -> list[tuple[Kind, bytes]]:
+        self._buffer += data
+        out = []
+        while len(self._buffer) >= HEADER.size:
+            magic, kind, reserved, size = HEADER.unpack_from(self._buffer)
+            if magic != MAGIC or reserved or size > MAX_PAYLOAD or kind not in Kind._value2member_map_:
+                raise ProtocolError("観測チャネルのフレームが不正")
+            if len(self._buffer) < HEADER.size + size:
+                break
+            out.append((Kind(kind), bytes(self._buffer[HEADER.size : HEADER.size + size])))
+            del self._buffer[: HEADER.size + size]
+        return out
+
+
+# fixtureディスク: ゲストinitが読む唯一の入力。runners/linux/guest/init.c と一致させる。
+DISK = struct.Struct("<8sIIII")
+ENTRY = struct.Struct("<32sII")
+DISK_MAGIC = b"SABLEFX1"
+FLAG_MOCK_NETWORK = 1
+# 観測できる公開関数。ゲストへは名前や番地ではなく、この並びの番号だけを渡す。init.c の POINTS と一致させる。
+POINTS = ("sable_point_begin", "sable_point_value", "sable_point_end")
+POINT_SHIFT = 8
+MODE_RUN, MODE_PROBE, MODE_HANG, MODE_FLOOD = 0, 1, 2, 3
+
+
+def point_flags(points: Iterable[str]) -> int:
+    """登録外の名前は ValueError。"""
+    return sum(1 << POINT_SHIFT + POINTS.index(p) for p in set(points))
+
+
+def fixture_disk(files: list[tuple[str, bytes]], seconds: int, mode: int = MODE_RUN, flags: int = 0) -> bytes:
+    """先頭のファイルを実行対象とする。"""
+    if len(files) > 4:
+        raise ValueError("ファイル数の上限")
+    head = bytearray(DISK.pack(DISK_MAGIC, mode, flags, seconds, len(files)))
+    offset = DISK.size + ENTRY.size * len(files)
+    for name, data in files:
+        raw = name.encode("ascii")
+        if not 1 <= len(raw) < 32 or not all(c.isalnum() or c in "._" for c in name) or name.startswith("."):
+            raise ValueError("使用できないファイル名")
+        head += ENTRY.pack(raw, offset, len(data))
+        offset += len(data)
+    body = bytes(head) + b"".join(d for _, d in files)
+    return body + b"\0" * (-len(body) % 4096)

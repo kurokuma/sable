@@ -1,0 +1,8 @@
+{"fixture": true, "source": "fixture_replay", "event_count": 8, "declared_coverage": {"direct_api": true, "direct_nt": true}}
+{"seq": 0, "monotonic_ns": 0, "subject": {"process_id": 100, "thread_id": 101, "process_name": "synthetic.exe"}, "category": "process", "action": "start", "outcome": "success", "represents": "runner", "parameters": {}}
+{"seq": 3, "monotonic_ns": 3000, "subject": {"process_id": 100, "thread_id": 101, "process_name": "synthetic.exe"}, "category": "registry", "action": "NtSetValueKey", "outcome": "success", "represents": "direct_nt", "parameters": {"key": "HKCU\\Software\\SableFixture", "value": "Marker"}}
+{"seq": 4, "monotonic_ns": 4000, "subject": {"process_id": 100, "thread_id": 101, "process_name": "synthetic.exe"}, "category": "network", "action": "connect", "outcome": "success", "represents": "direct_api", "parameters": {"address": "192.0.2.10", "port": 8080}}
+{"seq": 5, "monotonic_ns": 5000, "subject": {"process_id": 200, "thread_id": 201, "parent_ref": 100, "process_name": "synthetic-child.exe"}, "category": "process", "action": "start", "outcome": "success", "represents": "runner", "parameters": {}}
+{"seq": 6, "monotonic_ns": 6000, "subject": {"process_id": 200, "thread_id": 201, "parent_ref": 100, "process_name": "synthetic-child.exe"}, "category": "process", "action": "exit", "outcome": "success", "represents": "runner", "parameters": {"exit_code": 0}}
+{"seq": 7, "monotonic_ns": 7000, "subject": {"process_id": 100, "thread_id": 101, "process_name": "synthetic.exe"}, "category": "process", "action": "exit", "outcome": "success", "represents": "runner", "parameters": {"exit_code": 0}}
+{"seq": 99, "category": 
