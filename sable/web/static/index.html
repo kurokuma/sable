@@ -6,6 +6,7 @@
 <title>SABLE</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/charts.css">
 </head>
 <body>
 <header class="top">
@@ -53,6 +54,7 @@
 <div class="bar"><h2 id="jobs-title">解析の一覧</h2>
 <div class="chips" id="states" role="group" aria-label="状態で絞る"></div>
 <button type="button" id="compare" disabled>比較する</button>
+<select id="job-source" aria-label="投入元で絞る"></select><select id="job-profile" aria-label="解析方法で絞る"></select><select id="job-since" aria-label="期間で絞る"></select>
 <input id="job-search" type="search" maxlength="256" placeholder="名前・ハッシュ・設定・ルールで探す" aria-label="名前・ハッシュ・設定・ルールで探す"></div>
 <div class="panel flush"><table class="jobs"><thead><tr><th><span class="hide">比較に選ぶ</span></th><th>検体</th><th>投入元</th><th>解析</th><th>状態</th><th>開始</th><th>所要</th></tr></thead><tbody id="jobs"></tbody></table>
 <p class="empty" id="no-jobs" hidden></p></div>
@@ -66,7 +68,7 @@
 <div class="actions" id="actions"></div></div>
 <div id="progress" class="panel" hidden></div>
 <div id="body" hidden>
-<div class="tabs sticky" role="tablist" id="tabs"></div>
+<div class="sticky"><input id="find" type="search" maxlength="256" placeholder="この解析の中を探す（挙動、通信、ファイル、設定、文字列）" aria-label="この解析の中を探す"><div class="tabs" role="tablist" id="tabs"></div></div>
 <div id="tab"></div>
 </div>
 </main>
@@ -80,6 +82,7 @@
 <main id="system" hidden><h1>環境</h1><div id="health" class="grid"></div></main>
 
 <dialog id="ask"><form method="dialog"><p id="ask-text"></p><div class="row end"><button value="">やめる</button><button class="danger" value="yes">削除する</button></div></form></dialog>
+<script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

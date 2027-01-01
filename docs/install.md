@@ -8,9 +8,9 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf sable-0.5.0-linux-x64.tar.gz
-bash sable-0.5.0/packaging/install.sh install
-bash sable-0.5.0/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
+tar -xzf sable-0.6.0-linux-x64.tar.gz
+bash sable-0.6.0/packaging/install.sh install
+bash sable-0.6.0/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
 sable health
 ```
 

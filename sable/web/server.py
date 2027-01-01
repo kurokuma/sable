@@ -111,17 +111,15 @@ def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
     def page() -> Response:
         return Response((STATIC / "index.html").read_bytes(), media_type="text/html; charset=utf-8")
 
-    @api.get("/app.js")
-    def script() -> Response:
-        return Response((STATIC / "app.js").read_bytes(), media_type="text/javascript; charset=utf-8")
+    def serve(name: str, kind: str) -> None:
+        @api.get(f"/{name}")
+        def asset() -> Response:
+            return Response((STATIC / name).read_bytes(), media_type=f"{kind}; charset=utf-8")
 
-    @api.get("/theme.js")
-    def theme() -> Response:
-        return Response((STATIC / "theme.js").read_bytes(), media_type="text/javascript; charset=utf-8")
-
-    @api.get("/app.css")
-    def style() -> Response:
-        return Response((STATIC / "app.css").read_bytes(), media_type="text/css; charset=utf-8")
+    for name in ("theme.js", "app.js", "charts.js"):
+        serve(name, "text/javascript")
+    for name in ("app.css", "charts.css"):
+        serve(name, "text/css")
 
     @api.get("/api/v1/health", dependencies=private)
     def health() -> Any:

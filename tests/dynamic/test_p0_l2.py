@@ -91,7 +91,7 @@ def test_network_is_internal_only(lab, allow, monkeypatch):
 @pytest.mark.case("T00-12", "L5")
 def test_environment_is_recorded(lab, allow):
     caps = lab.controller.capabilities()
-    assert caps.architectures == ["x64"] and caps.guest_image_id
+    assert caps.architectures == ["x64", "x86"] and caps.guest_image_id
     _, report, detail = lab("F00")
     env = report.environment
     assert env["guest_image_id"] == caps.guest_image_id and env["windows_build"], env

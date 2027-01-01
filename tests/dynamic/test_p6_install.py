@@ -53,9 +53,9 @@ def test_linux_x64(place):
     archive, first = unpack(ROOT, place / "one")
     assert archive.read_bytes() == unpack(ROOT, place / "two")[0].read_bytes()
     names = [p.name.lower() for p in first.rglob("*")]
-    assert not [
-        n for n in names if n.endswith((".esd", ".squashfs", ".dll")) or n in ("vmlinuz", "initrd", "sable-runtime")
-    ]
+    assert not [n for n in names if n.endswith((".esd", ".squashfs")) or n in ("vmlinuz", "initrd", "sable-runtime")]
+    # DLLは、ソースから作った検体のほかは入れない
+    assert {n for n in names if n.endswith(".dll")} == {f"f27.{a}.dll" for a in ("x64", "x86", "arm64")}
 
     page = first / "sable/web/static/app.js"
     good = page.read_bytes()

@@ -29,14 +29,17 @@ lines = r.trace.decode("utf-8", "replace").splitlines()
 print("trace", len(r.trace), "bytes", len(lines), "lines")
 print("\n".join(x[:200] for x in lines[:8] + ["..."] + lines[-12:]))
 P
+# VMの時間判定に触れない試験だけを、L2と同時に動かす
+(docker build -q -f packaging/dev/Dockerfile --target network -t sable-network . > /dev/null &&
+  ./dev.sh network sh -c 'SABLE_RESULTS=/tmp/r.json python -m pytest -q -p no:cacheprovider tests/replay/test_p3_network.py >&2; code=$?; cat /tmp/r.json; exit $code' \
+  > results/network.json 2> results/network.log) & network=$!
 echo "== L2/L5"
 SABLE_L2=1 SABLE_RESULTS=results/dynamic.json timeout 400 python3 -m pytest -p no:cacheprovider -n 6 \
   --basetemp "$diag/t" tests/dynamic > results/dynamic.log 2>&1 || { code=1; cp results/dynamic.log "results/dynamic-failed-$(date +%s).log"; }
 grep -v Deprecat results/dynamic.log | tail -n 60
 echo "== 通信の後処理（検体なし、ネットワークなしのコンテナ）"
-docker build -q -f packaging/dev/Dockerfile --target network -t sable-network . > /dev/null &&
-  ./dev.sh network sh -c 'SABLE_RESULTS=/tmp/r.json python -m pytest -q -p no:cacheprovider tests/replay/test_p3_network.py >&2; code=$?; cat /tmp/r.json; exit $code' \
-  > results/network.json 2> results/network.log || { code=1; tail -n 20 results/network.log; }
+wait "$network" || code=1
+tail -n 5 results/network.log
 echo "== 配布物の導入、更新、巻き戻し、削除"
 SABLE_INSTALL=1 SABLE_RESULTS=results/install.json timeout 500 python3 -m pytest -p no:cacheprovider \
   tests/dynamic/test_p6_install.py > results/install.log 2>&1 || code=1

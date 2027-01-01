@@ -180,7 +180,8 @@ function rows() {
     b.setAttribute("aria-pressed", name === group);
     return b;
   }));
-  const shown = jobs.filter((j) => GROUPS[group](j));
+  const from = $("job-source").value, how = $("job-profile").value, since = Number($("job-since").value);
+  const shown = jobs.filter((j) => GROUPS[group](j) && (!from || j.source === from) && (!how || j.profile === how) && (!since || Date.now() - new Date(j.created) < since * 3600000));
   $("jobs").replaceChildren(...shown.map((j) => h("tr", { onclick: () => { location.hash = `#/job/${j.job_id}`; } }, pickBox(j),
     h("td", {}, h("a", { href: `#/job/${j.job_id}` }, title(j)), h("small", { className: "mono" }, j.sample_sha256.slice(0, 16))),
     h("td", { className: "w" }, SOURCES[j.source]), h("td", { className: "w" }, PROFILES[j.profile]),
@@ -206,27 +207,33 @@ async function list() {
   if (jobs.some(active) && !$("home").hidden) timer = setTimeout(guard(list), 1000);
 }
 $("job-search").oninput = () => { clearTimeout(timer); timer = setTimeout(guard(list), 250); };
+for (const [id, all, names] of [["job-source", "投入元: すべて", SOURCES], ["job-profile", "解析方法: すべて", PROFILES], ["job-since", "期間: すべて", { 1: "1時間以内", 24: "24時間以内", 168: "7日以内", 720: "30日以内" }]]) {
+  $(id).replaceChildren(h("option", { value: "" }, all), ...Object.entries(names).map(([k, v]) => h("option", { value: k }, v)));
+  $(id).onchange = rows;
+}
+$("find").oninput = debounce(() => current && draw(location.hash.split("/")[3]));
 $("more").onclick = guard(async () => { wanted += 50; await list(); });
 
 // ---- レポート
-let current = null, film = { urls: [], timer: 0, number: 1 };
+let current = null, ix = null, film = { urls: [], timer: 0, number: 1 };
 
-const time = (ns) => (ns - (current.behavior.find((e) => e.monotonic_ns !== null)?.monotonic_ns ?? 0)) / 1e6;
+const time = (ns) => ix.at(ns);
 const contentOf = (p) => p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
   (p.operation === "keep" ? `${size(p.size)} ${p.protect}` : ""));
 const targetOf = (p) => (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? p.path ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
-const verb = (e) => WORDS[e.parameters.operation] ?? ({ guest_start: "VM開始", guest_stop: "VM終了", debug_point_set: "観測点の設置", debug_point: "観測点に到達", yara_match: "ルールに一致" })[e.action] ?? e.action;
+const verb = (e) => WORDS[e.parameters.operation] ?? ({ guest_start: "VM開始", guest_stop: "VM終了", debug_point_set: "観測点の設置", debug_point: "観測点に到達", yara_match: "ルールに一致" })[e.action] ?? e.action.replace(/^(\w+)_flow$/, (_, p) => `${p.toUpperCase()}の通信`);
 const loud = (e) => !QUIET.has(e.parameters.operation);
 
 const TABS = {
   overview: ["概要", () => null, overview],
-  screens: ["画面", (r) => r.screenshots.length, screens],
+  processes: ["プロセス", (r) => r.execution ? [...ix.processes.values()].filter((p) => p.start !== null && !p.service).length : 0, processes],
   behavior: ["挙動", (r) => r.behavior.length, behavior],
+  screens: ["画面", (r) => r.screenshots.length, screens],
   network: ["通信", (r) => r.network.length, network],
-  files: ["ファイル", (r) => saved(r).length, (r) => h("div", { className: "stack" }, table([
+  files: ["ファイル", (r) => saved(r).length, (r) => h("div", { className: "stack" }, finder([
     ["パス", (a) => a.name], ["大きさ", (a) => size(a.size), "n"],
     ["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明（実行部品を含む）" : `展開（${a.method}）`],
-    ["SHA-256", (a) => mono(a.sha256)]], saved(r)))],
+    ["SHA-256", (a) => mono(a.sha256)]], saved(r), [["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明" : "展開"]], "保存したファイルはありません"))],
   static: ["静的解析", () => null, statics],
   memory: ["メモリ", (r) => r.memory.length, memory],
   debug: ["デバッガ", (r) => r.debug.length, debug],
@@ -239,29 +246,32 @@ const found = (r) => r.configs.filter((c) => ["ok", "partial"].includes(c.status
 const open = (tab) => () => { location.hash = `#/job/${current.job.job_id}/${tab}`; };
 
 function overview(r) {
-  const x = r.execution, o = r.coverage.observation, check = r.coverage.record_check, hits = r.matches.filter((m) => m.status === "match");
+  const x = r.execution, o = r.coverage.observation, check = r.coverage.record_check, hits = r.matches.filter((m) => m.status === "match")
+    .sort((a, b) => ix.rules.has(b.rule) - ix.rules.has(a.rule) || (a.engine === "capa") - (b.engine === "capa"));
   const reasons = { exited: "正常に終了", timeout: "時間上限で停止", cancelled: "中止", limit: "出力量の上限で停止", runner_error: "ゲストが応答しなくなった" };
-  const count = (name, n, tab, filter) => h("button", { type: "button", disabled: !n,
-    onclick: () => { if (filter) view.category = filter; open(tab)(); } }, h("b", {}, n), name);
-  const of = (c) => r.behavior.filter((e) => e.category === c && loud(e)).length;
+  const tile = (name, pic, n, go) => h("button", { type: "button", disabled: !n, onclick: go }, icon(pic), h("b", {}, n.toLocaleString("ja-JP")), name);
+  const mine = r.behavior.filter((e) => !e.parameters.background);
+  const kind = (name, c) => tile(name, c, mine.filter((e) => e.category === c && loud(e)).length, () => explore({ kinds: [c] }));
   return h("div", { className: "stack" },
-    x && !r.fixture_mode && h("p", { className: "panel note" }, "検体はVM内の記録を偽造できます。食い違いが見つからないことは、記録が本物である証拠にはなりません。"),
-    x && h("section", { className: "panel counts" },
-      count("プロセス", r.behavior.filter((e) => e.action === "process_start" && !e.parameters.background).length, "behavior", "process"),
-      count("ファイル操作", of("file"), "behavior", "file"), count("レジストリ操作", of("registry"), "behavior", "registry"),
-      count("通信", r.network.length, "network"), count("画面", r.screenshots.length, "screens"),
-      count("保存ファイル", saved(r).length, "files"), count("抽出した設定", found(r).length, "intel")),
-    h("div", { className: "cards" }, panel("検出したもの", hits.length ? h("ul", { className: "list" }, hits.slice(0, 30).map((m) => h("li", {}, m.rule,
+    x && h("section", { className: "tiles" },
+      tile("プロセス", "process", mine.filter((e) => e.action === "process_start").length, open("processes")),
+      kind("ファイル操作", "file"), kind("レジストリ操作", "registry"), tile("通信", "network", r.network.filter((f) => !f.relay).length, open("network")),
+      tile("画面", "screen", r.screenshots.length, open("screens")), tile("保存ファイル", "file", saved(r).length, open("files")), tile("抽出した設定", "config", found(r).length, open("intel"))),
+    x && panel("いつ、何をしたか", timeline(ix, mine.filter(loud), { onpick: (c, from, to) => explore({ kinds: c ? [c] : [], from, to }) })),
+    x && panel("プロセスツリー", processMap(ix, { onpick: (pid, c) => explore({ pid, kinds: c ? [c] : [] }), onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
+    h("div", { className: "cards" }, panel(`検出したもの（${hits.length}）`, hits.length ? h("ul", { className: "list" }, hits.slice(0, 30).map((m) => h("li", {},
+      ix.rules.has(m.rule) ? h("button", { type: "button", className: "link", title: "根拠の記録を見る", onclick: () => explore({ rule: m.rule, changes: false }) }, m.rule) : m.rule,
       h("small", {}, [ENGINES[m.engine], m.description, m.attack.join("、"), m.synthetic && "試験用ルール"].filter(Boolean).join(" · "))))) :
       empty("一致したルールはありません"), h("p", { className: "note" }, "良性・悪性の判定はしていません。")),
+    r.attack_mapping.length ? panel("ATT&CKの候補", attackMap(r.attack_mapping, (rule) => explore({ rule, changes: false }), ix.rules)) : null,
     r.screenshots.length ? panel("最後の画面", lastShot(r)) : null,
-    x && panel("プロセス", tree(r)),
     panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["投入元", SOURCES[r.job.source]],
       ["取得元", r.sample.origin], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
       ["記録の突合せ", check && { consistent: "食い違いなし", incomplete: "記録が途中までなので、一部だけ確認", inconsistent: `食い違いあり\n${check.findings.join("\n")}` }[check.status]],
-      ["対象外", x && "Win32 APIの呼出し、主要なもの以外のシステムコール"], ["Windows", x && r.environment.windows_build]])),
+      ["対象外", x && "Win32 APIの呼出し、主要なもの以外のシステムコール"], ["Windows", x && r.environment.windows_build]]),
+    x && !r.fixture_mode && h("p", { className: "note" }, "検体はVM内の記録を偽造できます。食い違いが見つからないことは、記録が本物である証拠にはなりません。")),
     r.errors.length ? panel("制約と問題", h("ul", { className: "list" }, r.errors.map((e) =>
       h("li", {}, e.message, h("small", {}, `${e.component} · ${e.kind === "unsupported" ? "未対応" : e.kind}`))))) : null));
 }
@@ -272,15 +282,11 @@ function lastShot(r) {
   return h("button", { type: "button", className: "shot", title: "コマ送りで見る", onclick: open("screens") }, image);
 }
 
-function tree(r) {
-  const started = r.behavior.filter((e) => e.action === "process_start");
-  const known = new Set(started.map((e) => e.subject.process_id));
-  const branch = (parent) => started.filter((e) => parent === null ? !known.has(e.subject.parent_ref) : e.subject.parent_ref === parent)
-    .map((e) => {
-      const children = branch(e.subject.process_id);
-      return h("li", {}, e.subject.process_name, h("small", {}, `PID ${e.subject.process_id}${e.parameters.background ? " · Windowsのサービス" : ""}`), children.length > 0 && h("ul", {}, children));
-    });
-  return started.length ? h("ul", { className: "tree" }, branch(null)) : empty("記録なし");
+function processes(r) {
+  if (!r.execution) return empty("静的解析だけなので、プロセスの記録はありません");
+  return h("div", { className: "stack" }, panel(null, processMap(ix, { selected: view.pid,
+    onpick: (pid, c) => explore({ pid, kinds: c ? [c] : [] }), onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
+  h("p", { className: "note" }, "右の帯は動いていた期間です。名前や項目を押すと、その記録だけを表示します。件数に、読み取りと参照は含みません。"));
 }
 
 // 画面のコマ送り。再生の間隔は記録どおりとし、長い静止だけを短くする。
@@ -341,27 +347,156 @@ function screens(r) {
   return box;
 }
 
-const view = { category: "", word: "", changes: true };
+// ---- 挙動の絞り込み
+const CLEAR = { word: "", kinds: [], pid: null, operation: "", outcome: "", rule: "", changes: true, services: false, from: null, to: null, grouped: false };
+const view = { ...CLEAR };
+function explore(filter) {
+  Object.assign(view, CLEAR, filter);
+  if (location.hash.endsWith("/behavior")) draw("behavior"); else open("behavior")();
+}
+
+// 空白区切りはすべてを含む。"..." は一語、先頭の - は除外、pid:数字 はプロセス
+function wordsOf(text) {
+  return (text.toLowerCase().match(/-?"[^"]*"|\S+/g) ?? []).map((t) => {
+    const no = t.length > 1 && t.startsWith("-"), body = (no ? t.slice(1) : t).replaceAll('"', "");
+    return { no, pid: /^pid:\d+$/.test(body) ? Number(body.slice(4)) : null, body };
+  }).filter((t) => t.body);
+}
+const texts = new WeakMap();
+function textOf(e) {
+  if (!texts.has(e)) texts.set(e, [e.action, verb(e), CATEGORIES[e.category], e.subject.process_name, ...Object.values(e.parameters).map((v) => typeof v === "object" ? JSON.stringify(v) : String(v))].join("\n").toLowerCase());
+  return texts.get(e);
+}
+function matches(e, skip = {}) {
+  const ms = e.monotonic_ns === null ? null : ix.at(e.monotonic_ns);
+  return (skip.kinds || !view.kinds.length || view.kinds.includes(e.category)) && (view.pid === null || e.subject.process_id === view.pid) &&
+    (!view.operation || verb(e) === view.operation) && (!view.outcome || e.outcome === view.outcome) && (!view.rule || (view.rule === "*" ? ix.flagged.has(e.event_id) : ix.rules.get(view.rule)?.has(e.event_id))) &&
+    (!view.changes || loud(e)) && (view.services || !e.parameters.background) &&
+    (skip.time || view.from === null || (ms !== null && ms >= view.from && ms <= view.to)) &&
+    wordsOf(view.word).every((t) => (t.pid === null ? textOf(e).includes(t.body) : e.subject.process_id === t.pid) !== t.no);
+}
+
+const choice = (label, value, options, set) => {
+  const s = h("select", { ariaLabel: label, onchange: () => set(s.value) }, options.map(([v, name]) => h("option", { value: v, selected: String(v) === String(value) }, name)));
+  return s;
+};
+function debounce(f, wait = 150) {
+  let t = 0;
+  return () => { clearTimeout(t); t = setTimeout(f, wait); };
+}
+
 function behavior(r) {
   if (!r.behavior.length) return empty("静的解析だけなので、挙動の記録はありません");
-  const out = h("div", {}), count = h("span", {});
-  const draw = () => {
-    const word = view.word.toLowerCase();
-    const list = r.behavior.filter((e) => (!view.category || e.category === view.category) && (!view.changes || loud(e)) &&
-      (!word || JSON.stringify([e.action, e.parameters]).toLowerCase().includes(word)));
-    count.textContent = `${list.length} / ${r.behavior.length}件`;
-    out.replaceChildren(table([["時刻 ms", (e) => e.monotonic_ns === null ? "" : time(e.monotonic_ns).toFixed(1), "n"],
-      ["PID", (e) => e.subject.process_id, "n"], ["操作", verb, "w"], ["対象", (e) => targetOf(e.parameters)],
-      ["内容", (e) => contentOf(e.parameters)], ["結果", (e) => OUTCOMES[e.outcome], "w"], ["記録元", (e) => mono(e.action)]], list, "条件に合う記録はありません"));
+  const box = h("div", { className: "stack" }), chart = h("div", {}), chips = h("div", { className: "chips", role: "group", ariaLabel: "種類で絞る" }), active_ = h("div", { className: "chips on" });
+  const out = h("div", {}), count = h("output", {});
+  let shown = 200;
+  const set = (change) => { Object.assign(view, change); shown = 200; fill(); };
+  const word = h("input", { type: "search", value: view.word, placeholder: "対象や内容で探す。例: temp -\"open\" pid:1200", ariaLabel: "対象や内容で探す", oninput: debounce(() => set({ word: word.value })) });
+  const selects = h("div", { className: "filters" }), names = [...ix.processes.values()].filter((p) => p.name);
+  const pressed = (b, on) => { b.setAttribute("aria-pressed", on); return b; };
+  const check = (key, text, flip = false) => { const b = h("input", { type: "checkbox", checked: view[key] !== flip, onchange: () => set({ [key]: b.checked !== flip }) }); return h("label", {}, b, " " + text); };
+
+  // 条件の欄は作り直すので、キーボードの位置を戻す
+  function fill() {
+    const area = [chips, selects].find((x) => x.contains(document.activeElement)), parts = () => [...area.querySelectorAll("button, select, input")];
+    const n = area && parts().indexOf(document.activeElement);
+    refill();
+    if (area) parts()[n]?.focus();
+  }
+  function refill() {
+    const list = r.behavior.filter((e) => matches(e));
+    const wide = r.behavior.filter((e) => matches(e, { kinds: true }));
+    chips.replaceChildren(...[...new Set(r.behavior.map((e) => e.category))].map((c) => pressed(h("button", { type: "button", onclick: () => set({ kinds: view.kinds.includes(c) ? view.kinds.filter((k) => k !== c) : [...view.kinds, c] }) },
+      ICONS[c] && icon(c), CATEGORIES[c] ?? c, h("small", {}, wide.filter((e) => e.category === c).length)), view.kinds.includes(c))));
+    const operations = [...new Set(r.behavior.filter((e) => !view.kinds.length || view.kinds.includes(e.category)).map(verb))].sort();
+    if (view.operation && !operations.includes(view.operation)) return set({ operation: "" });
+    selects.replaceChildren(
+      choice("プロセス", view.pid ?? "", [["", "すべてのプロセス"], ...names.filter((p) => view.services || !p.service).map((p) => [p.pid, `${p.name}（${p.pid}）`])], (v) => set({ pid: v === "" ? null : Number(v) })),
+      choice("操作", view.operation, [["", "すべての操作"], ...operations.map((o) => [o, o])], (v) => set({ operation: v })),
+      choice("結果", view.outcome, [["", "すべての結果"], ...[...new Set(r.behavior.map((e) => e.outcome))].map((o) => [o, OUTCOMES[o] ?? o])], (v) => set({ outcome: v })),
+      choice("検出", view.rule, [["", "検出で絞らない"], ...(ix.rules.size ? [["*", "検出の根拠だけ"]] : []), ...[...ix.rules.keys()].map((k) => [k, k])], (v) => set({ rule: v, changes: !v && view.changes })),
+      check("changes", "読み取りと参照を隠す"), check("services", "Windowsのサービスも表示"), check("grouped", "同じ操作をまとめる"));
+    const p = ix.processes.get(view.pid);
+    const tags = [view.word && [`「${view.word}」`, { word: "" }], view.pid !== null && [`${p?.name || "プロセス"}（${view.pid}）`, { pid: null }], view.operation && [view.operation, { operation: "" }],
+      view.outcome && [OUTCOMES[view.outcome] ?? view.outcome, { outcome: "" }], view.rule && [view.rule === "*" ? "検出の根拠" : view.rule, { rule: "" }], view.from !== null && [`${seconds(view.from)} 〜 ${seconds(view.to)}`, { from: null, to: null }],
+      ...view.kinds.map((k) => [CATEGORIES[k] ?? k, { kinds: view.kinds.filter((x) => x !== k) }])].filter(Boolean);
+    active_.replaceChildren(...tags.map(([text, off]) => h("button", { type: "button", title: "この条件を外す", onclick: () => { set(off); if ("word" in off) word.value = ""; } }, text, " ×")),
+      ...(tags.length ? [h("button", { type: "button", className: "link", onclick: () => { set({ ...CLEAR }); word.value = ""; } }, "条件をすべて外す")] : []));
+    count.textContent = `${list.length.toLocaleString("ja-JP")}件（全${r.behavior.length.toLocaleString("ja-JP")}件）`;
+    chart.replaceChildren(timeline(ix, r.behavior.filter((e) => matches(e, { time: true })), { range: view.from === null ? null : [view.from, view.to],
+      onpick: (c, from, to) => set({ from, to, ...(c ? { kinds: [c] } : {}) }) }));
+    out.replaceChildren(view.grouped ? together(list) : lines(list));
+  }
+
+  function lines(list) {
+    if (!list.length) return empty("条件に合う記録はありません。条件を外すと見つかるかもしれません");
+    const body = h("tbody", {}, list.slice(0, shown).map((e) => {
+      const rules = ix.flagged.get(e.event_id);
+      const more = h("button", { type: "button", className: "fold", ariaLabel: "詳細" }, "＋");
+      const row = h("tr", { className: rules ? "hit" : "", onclick: (ev) => {
+        if (getSelection().toString() || ev.target.closest("a")) return;
+        const is = row.nextSibling?.classList.contains("detail");
+        more.textContent = is ? "＋" : "−";
+        more.setAttribute("aria-expanded", !is);
+        if (is) row.nextSibling.remove(); else row.after(h("tr", { className: "detail" }, h("td", { colSpan: 7 }, detail(e, rules))));
+      } }, h("td", {}, more), h("td", { className: "n" }, e.monotonic_ns === null ? "" : ix.at(e.monotonic_ns).toFixed(1)),
+      h("td", { className: "w" }, e.subject.process_name ?? "", e.subject.process_id !== null && h("small", {}, `PID ${e.subject.process_id}`)),
+      h("td", { className: "w" }, h("span", { className: "verb" }, ICONS[e.category] && icon(e.category), verb(e))), h("td", {}, targetOf(e.parameters), rules && h("small", { className: "warn" }, `検出: ${rules.join("、")}`)),
+      h("td", { className: "clip" }, contentOf(e.parameters)), h("td", { className: "w" + (["failed", "denied"].includes(e.outcome) ? " dim" : "") }, OUTCOMES[e.outcome]));
+      more.setAttribute("aria-expanded", "false");
+      return row;
+    }));
+    return h("div", {}, h("div", { className: "panel flush" }, h("table", { className: "events" }, h("thead", {}, h("tr", {}, ["", "時刻 ms", "プロセス", "操作", "対象", "内容", "結果"].map((k, n) => h("th", { className: n === 1 ? "n" : "" }, k)))), body)),
+      list.length > shown && h("button", { type: "button", className: "further", onclick: () => { shown += 500; out.replaceChildren(lines(list)); } }, `さらに表示（残り${(list.length - shown).toLocaleString("ja-JP")}件）`));
+  }
+  const detail = (e, rules) => facts([["記録元", e.action], ["分類", CATEGORIES[e.category] ?? e.category], ["プロセス", e.subject.process_id !== null && `${e.subject.process_name ?? ""}（PID ${e.subject.process_id}、スレッド ${e.subject.thread_id ?? "不明"}）`],
+    ["検出", rules?.join("、")], ...Object.entries(e.parameters).filter(([k]) => k !== "operation").map(([k, v]) => [k, typeof v === "object" ? JSON.stringify(v) : String(v)]), ["根拠", e.evidence_refs.join("\n")]]);
+  function together(list) {
+    const groups = new Map();
+    for (const e of list) {
+      const key = JSON.stringify([e.subject.process_id, verb(e), targetOf(e.parameters)]), g = groups.get(key) ?? { first: e, n: 0, last: e };
+      groups.set(key, Object.assign(g, { n: g.n + 1, last: e }));
+    }
+    return table([["回数", (g) => g.n.toLocaleString("ja-JP"), "n"], ["プロセス", (g) => `${g.first.subject.process_name ?? ""}（${g.first.subject.process_id ?? ""}）`, "w"], ["操作", (g) => verb(g.first), "w"], ["対象", (g) => targetOf(g.first.parameters)],
+      ["最初 ms", (g) => g.first.monotonic_ns === null ? "" : ix.at(g.first.monotonic_ns).toFixed(1), "n"], ["最後 ms", (g) => g.last.monotonic_ns === null ? "" : ix.at(g.last.monotonic_ns).toFixed(1), "n"]], [...groups.values()].sort((a, b) => b.n - a.n), "条件に合う記録はありません");
+  }
+  box.append(h("section", { className: "panel finder" }, h("div", { className: "bar" }, word, count), chips, selects, active_), h("section", { className: "panel" }, chart), out);
+  fill();
+  return box;
+}
+
+// 語と、列ごとの選択肢で絞れる表。picks は [見出し, 値を作る関数]
+function finder(columns, list, picks, none, start = "") {
+  if (!list.length) return empty(none);
+  const out = h("div", {}), count = h("output", {}), chosen = {}, word = h("input", { type: "search", value: start, placeholder: "この表の中を探す", ariaLabel: "この表の中を探す" });
+  const fill = () => {
+    const words = wordsOf(word.value);
+    const left = list.filter((x) => picks.every(([k, f]) => !chosen[k] || String(f(x)) === chosen[k]) && words.every((t) => JSON.stringify(x).toLowerCase().includes(JSON.stringify(t.body).slice(1, -1)) !== t.no));
+    count.textContent = `${left.length} / ${list.length}件`;
+    out.replaceChildren(table(columns, left, "条件に合うものはありません"));
   };
-  const kinds = [...new Set(r.behavior.map((e) => e.category))];
-  if (view.category && !kinds.includes(view.category)) view.category = "";
-  const select = h("select", { ariaLabel: "種類", onchange: () => { view.category = select.value; draw(); } },
-    h("option", { value: "" }, "すべての種類"), kinds.map((k) => h("option", { value: k, selected: k === view.category }, CATEGORIES[k] ?? k)));
-  const quiet = h("input", { type: "checkbox", checked: view.changes, onchange: () => { view.changes = quiet.checked; draw(); } });
-  const word = h("input", { type: "search", value: view.word, placeholder: "対象や内容で絞る", ariaLabel: "対象や内容で絞る", oninput: () => { view.word = word.value; draw(); } });
-  draw();
-  return h("div", { className: "stack" }, h("div", { className: "bar" }, select, h("label", {}, quiet, " 読み取りと参照を隠す"), count, word), out);
+  word.oninput = debounce(fill);
+  const selects = picks.map(([k, f]) => [k, [...new Set(list.map((x) => String(f(x))))].sort()]).filter(([, v]) => v.length > 1)
+    .map(([k, values]) => choice(k, "", [["", `${k}: すべて`], ...values.map((v) => [v, v])], (v) => { chosen[k] = v; fill(); }));
+  fill();
+  return h("div", {}, h("div", { className: "bar" }, selects, count, word), out);
+}
+
+// ---- 解析結果の横断検索
+function everywhere(r, text) {
+  const words = wordsOf(text), has = (s) => words.every((t) => String(s).toLowerCase().includes(t.body) !== t.no);
+  const events = r.behavior.filter((e) => has(`${textOf(e)}\npid:${e.subject.process_id}`));
+  const sets = [
+    ["挙動", events, (e) => [`${verb(e)} ${targetOf(e.parameters)}`, `${e.subject.process_name ?? ""} ${e.monotonic_ns === null ? "" : `${ix.at(e.monotonic_ns).toFixed(0)} ms`}`], () => explore({ word: text, changes: false, services: true })],
+    ["通信", r.network.filter((f) => has(JSON.stringify(f))), (f) => [`${f.protocol.toUpperCase()} ${f.destination}:${f.destination_port}`, [...f.dns.flatMap((m) => m.questions.map((q) => q.name)), ...f.http.map((x) => x.host + x.uri)].join("、")], open("network")],
+    ["検出", r.matches.filter((m) => m.status === "match" && has(JSON.stringify(m))), (m) => [m.rule, m.description], open("overview")],
+    ["ファイル", saved(r).filter((a) => has(`${a.name} ${a.sha256}`)), (a) => [a.name, a.sha256], open("files")],
+    ["設定とIOC", [...found(r).filter((c) => has(JSON.stringify(c))).map((c) => [c.parser_id, c.CNCs.join("、")]), ...r.ioc_candidates.filter((i) => has(i.value)).map((i) => [i.value, i.type])], (x) => x, open("intel")],
+    ["文字列", (r.static.strings?.strings ?? []).filter((x) => has(x.value)), (x) => [x.value, `0x${x.offset.toString(16)}`], open("static")]].filter(([, l]) => l.length);
+  return h("div", { className: "stack" }, sets.length ? sets.map(([name, list, show, go]) => panel(`${name}（${list.length}）`, h("ul", { className: "list" }, list.slice(0, 8).map((x) => {
+    const [a, b] = show(x);
+    return h("li", {}, a, b && h("small", {}, b));
+  })), h("button", { type: "button", onclick: () => { $("find").value = ""; go(); if (!location.hash.endsWith("/behavior")) draw(location.hash.split("/")[3]); } }, `${name}を開く`))) : empty("見つかりませんでした"));
 }
 
 function network(r) {
@@ -371,10 +506,14 @@ function network(r) {
     ...f.http.map((x) => ["HTTP", x.host, `${x.method} ${x.uri}`, x.status ?? "応答なし"]),
     ...(f.tls ? [["TLS", f.tls.server_name, "", ""]] : [])]);
   const peer = r.coverage.network_peer;
+  const place_ = h("div", {}), flows = (word) => place_.replaceChildren(finder([["種別", (f) => f.protocol.toUpperCase(), "w"],
+    ["宛先", (f) => `${f.destination}:${f.destination_port}${f.relay ? "（実行部品の中継）" : ""}`], ["送信", (f) => [f.sent_text ?? f.sent_hex, h("small", {}, size(f.sent_bytes))]],
+    ["受信", (f) => [f.received_text ?? f.received_hex, h("small", {}, size(f.received_bytes))]], ["PID（推定）", (f) => f.related_process_id, "n"]],
+  r.network, [["種別", (f) => f.protocol.toUpperCase()], ["宛先", (f) => `${f.destination}:${f.destination_port}`]], "通信の記録はありません", word));
+  flows("");
+  const map = networkMap(r, ix, (where) => flows(`"${where.slice(0, where.lastIndexOf(":"))}"`));
   return h("div", { className: "stack" }, peer && peer.mode !== "none" && h("p", { className: "note" }, `通信相手: ${peer.note}。`),
-    table([["種別", (f) => f.protocol.toUpperCase(), "w"],
-    ["宛先", (f) => `${f.destination}:${f.destination_port}${f.relay ? "（実行部品の中継）" : ""}`], ["送信", (f) => f.sent_text ?? f.sent_hex],
-    ["受信", (f) => f.received_text ?? f.received_hex], ["PID（推定）", (f) => f.related_process_id, "n"]], r.network, "通信の記録はありません"),
+    map && panel("誰がどこと通信したか", map), place_,
   asked.length ? h("h2", {}, "要求の内訳") : null,
   asked.length ? table([["種別", (x) => x[0], "w"], ["接続先", (x) => x[1]], ["要求", (x) => x[2]], ["結果", (x) => x[3]]], asked) : null);
 }
@@ -391,6 +530,7 @@ function statics(r) {
       [k === "size" ? "大きさ" : k.toUpperCase(), k === "size" ? size(v) : mono(String(v))]))),
     pe && panel("PE", facts([["形式", pe.format], ["CPU", pe.machine], ["作成時刻", pe.timestamp ? new Date(pe.timestamp * 1000).toLocaleString("ja-JP") : "なし"],
       ["署名", pe.signature.present ? "あり（検証はしていない）" : "なし"]])),
+    pe && pe.sections.length > 0 && panel("セクションのエントロピー", entropyChart(pe.sections)),
     pe && h("h2", {}, "セクション"), pe && table([["名前", (x) => mono(x.name)], ["RVA", (x) => mono("0x" + x.rva.toString(16)), "n"],
       ["大きさ", (x) => size(x.raw_size), "n"], ["エントロピー", (x) => x.entropy.toFixed(2), "n"], ["SHA-256", (x) => mono(x.sha256)]], pe.sections),
     pe && panel("インポート", Object.keys(pe.imports).length ? Object.entries(pe.imports).map(([dll, names]) =>
@@ -431,7 +571,7 @@ function intel(r) {
   !found(r).length && empty("取り出せた設定はありません"),
   missed.length > 0 && panel("系統は分かったが、設定を取り出せなかったもの", h("ul", { className: "list" }, missed.map((c) => h("li", {}, c.parser_id.replace("cape:", ""), h("small", {}, c.reason))))),
   h("h2", {}, "IOCの候補"),
-  table([["種類", (i) => i.type, "w"], ["値", (i) => mono(i.value)], ["根拠", (i) => basis[i.basis], "w"], ["注記", (i) => i.synthetic ? "合成データ" : "", "w"]], r.ioc_candidates, "候補はありません"),
+  finder([["種類", (i) => i.type, "w"], ["値", (i) => mono(i.value)], ["根拠", (i) => basis[i.basis], "w"], ["注記", (i) => i.synthetic ? "合成データ" : "", "w"]], r.ioc_candidates, [["種類", (i) => i.type], ["根拠", (i) => basis[i.basis]]], "候補はありません"),
   r.attack_mapping.length ? h("h2", {}, "ATT&CKの候補") : null,
   r.attack_mapping.length ? table([["技法", (a) => a.technique, "w"], ["ルール", (a) => a.source_rule], ["条件", (a) => a.condition]], r.attack_mapping) : null);
 }
@@ -477,11 +617,13 @@ function draw(tab) {
   clearTimeout(film.timer);
   film.timer = 0;
   $("tabs").replaceChildren(...Object.entries(TABS).map(([key, [name, count]]) => {
-    const n = count(current), b = h("button", { type: "button", role: "tab", onclick: open(key) }, name, n !== null && h("small", {}, n));
+    const n = count(current), b = h("button", { type: "button", role: "tab", onclick: () => { const was = $("find").value; $("find").value = ""; if (was && location.hash.endsWith("/" + key)) draw(key); else if (was && key === "overview" && !location.hash.split("/")[3]) draw(key); else open(key)(); } }, name, n !== null && h("small", {}, n));
     b.setAttribute("aria-selected", key === tab);
     return b;
   }));
-  $("tab").replaceChildren(TABS[tab][2](current));
+  tip.hidden = true;
+  const word = $("find").value.trim();
+  $("tab").replaceChildren(word ? everywhere(current, word) : TABS[tab][2](current));
 }
 
 async function save(format, name, type) {
@@ -529,10 +671,12 @@ async function report(id, tab) {
   if (!has) return;
   film.urls.forEach((u) => u.then(URL.revokeObjectURL, () => {}));
   film = { urls: [], timer: 0, number: 1 };
-  Object.assign(view, { category: "", word: "", changes: true });
+  Object.assign(view, CLEAR);
+  $("find").value = "";
   const r = await get(`/jobs/${id}/report`);
   if (!location.hash.startsWith(`#/job/${id}`)) return;
   current = r;
+  ix = indexOf(r);
   draw(tab);
 }
 

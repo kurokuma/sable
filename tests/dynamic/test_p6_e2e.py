@@ -65,7 +65,7 @@ def test_every_registered_fixture(allow, store, tmp_path):
     assert not problems, problems
     assert {r["fixture"] for r in rows} == set(allow.by_id)
     capability = backend.capabilities()
-    assert capability.architectures == ["x64"] and capability.screenshot == "supported"
+    assert capability.architectures == ["x64", "x86"] and capability.screenshot == "supported"
 
 
 @pytest.mark.case("T60-02", "L2")
