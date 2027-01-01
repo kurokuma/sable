@@ -6,7 +6,7 @@ import threading
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from ..core.fixtures import Resolved
+from ..core.fixtures import Resolved, Uploaded
 from ..core.models import Capabilities, ExecutionResult, Limits
 
 
@@ -17,13 +17,13 @@ class Backend(Protocol):
         """前回残ったVMと差分を片付ける。片付かなかったものの説明を返す。"""
         ...
 
-    def preflight(self, sample: Resolved, limits: Limits) -> list[str]:
+    def preflight(self, sample: Resolved | Uploaded, limits: Limits) -> list[str]:
         """実行できない理由。空なら実行してよい。"""
         ...
 
     def execute(
         self,
-        sample: Resolved,
+        sample: Resolved | Uploaded,
         companions: list[Resolved],
         limits: Limits,
         cancel: threading.Event,

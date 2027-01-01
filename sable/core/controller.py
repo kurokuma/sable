@@ -13,7 +13,7 @@ from ..backends import Backend
 from ..processing import archive, pipeline
 from ..processing.run import analyze, worker_available
 from .fetch import FetchError, fetch
-from .fixtures import MAX_UPLOAD_BYTES, UPLOAD, Allowlist, FixtureError, Resolved, Uploaded
+from .fixtures import MAX_UPLOAD_BYTES, UPLOAD, Allowlist, FixtureError, Resolved, Uploaded, why_not_runnable
 from .models import (
     TERMINAL,
     Artifact,
@@ -32,6 +32,8 @@ from .models import (
 )  # fmt: skip
 from .policy import PolicyViolation, check_points
 from .store import Store, StoreError
+
+NOT_PERMITTED = "投入した検体の実行は、この機器では承認されていない（sable execution allow）"
 
 
 class Rejected(Exception):
@@ -72,8 +74,9 @@ class Controller:
         return {"version": __version__, "static_analysis": worker is None, "static_reason": worker,
                 "dynamic_analysis": not reasons and caps is not None,
                 "dynamic_reasons": reasons or ([] if caps else ["実行バックエンドがない"]), "lockdown": lock,
-                "policy": {"execute_fixtures_only": True, "url_fetch": self.allow_url, "external_network": False,
-                           "host_shares": False, "max_upload_bytes": MAX_UPLOAD_BYTES}}  # fmt: skip
+                "policy": {"execute_samples": self.store.execution_permitted(), "url_fetch": self.allow_url,
+                           "external_network": False, "host_shares": False,
+                           "max_upload_bytes": MAX_UPLOAD_BYTES}}  # fmt: skip
 
     def capabilities(self) -> Capabilities | None:
         return self.backend.capabilities() if self.backend else None
@@ -99,24 +102,47 @@ class Controller:
         return job
 
     def submit_bytes(
-        self, name: str, data: bytes, password: str = "", source: Literal["upload", "url"] = "upload", origin: str = ""
+        self,
+        name: str,
+        data: bytes,
+        password: str = "",
+        source: Literal["upload", "url"] = "upload",
+        origin: str = "",
+        execute: bool = False,
     ) -> list[Job]:
-        """利用者の検体を静的解析に回す。暗号化ZIPは中のファイルごとに一件とする。実行はしない。"""
+        """利用者の検体を解析に回す。暗号化ZIPは中のファイルごとに一件とする。
+
+        VMで実行するのは、この機器での実行が承認されていて、さらに execute で頼まれたときだけ。
+        """
         name = name.replace("\\", "/").rsplit("/", 1)[-1] or "sample"
         try:
+            if execute and not self.store.execution_permitted():
+                raise Rejected(NOT_PERMITTED)
             samples = self._unpack(name, data, password, source, origin)
+            if execute:
+                samples = self._runnable(samples)
         except Rejected as e:
             self.store.audit("submission_rejected", name=name[:512], source=source, reason=str(e))
             raise
         jobs = []
         for s in samples:
             job = Job(fixture_id=UPLOAD, variant=s.variant, name=s.name, source=s.source, sample_sha256=s.sha256,
-                      profile=Profile.static)  # fmt: skip
+                      profile=Profile.standard if s.execute else Profile.static)  # fmt: skip
             self.store.add_job(job, s.size)
             self.store.audit("accepted", job.job_id, sha256=s.sha256, profile=job.profile, name=s.name,
                              source=s.source, origin=s.origin)  # fmt: skip
             jobs.append(self._start(job, s))
         return jobs
+
+    @staticmethod
+    def _runnable(samples: list[Uploaded]) -> list[Uploaded]:
+        """実行できるものだけに印を付ける。ZIPの中の残りは静的解析に回す。"""
+        why = [why_not_runnable(s.read()) for s in samples]
+        if all(why):
+            raise Rejected(f"VMで実行できない: {why[0]}")
+        return [
+            Uploaded(s.name, s.read(), s.source, s.origin, execute=not w) for s, w in zip(samples, why, strict=True)
+        ]
 
     def _unpack(
         self, name: str, data: bytes, password: str, source: Literal["upload", "url"], origin: str
@@ -139,16 +165,18 @@ class Controller:
                 return [s for s in inner if s.size]
         return [Uploaded(name, data, source, origin)]
 
-    def submit_url(self, url: str, password: str = "") -> list[Job]:
+    def submit_url(self, url: str, password: str = "", execute: bool = False) -> list[Job]:
         if not self.allow_url:
             raise Rejected("URLからの取得は無効。sable serve --allow-url で起動すると使える")
+        if execute and not self.store.execution_permitted():  # 実行できないと分かっているなら、取りに行かない
+            raise Rejected(NOT_PERMITTED)
         try:
             name, data, final = fetch(url, MAX_UPLOAD_BYTES)
         except FetchError as e:
             self.store.audit("fetch_rejected", url=url[:4096], reason=str(e))
             raise Rejected(str(e)) from None
         self.store.audit("fetched", url=url[:4096], final=final[:4096], size=len(data))
-        return self.submit_bytes(name, data, password, "url", final)
+        return self.submit_bytes(name, data, password, "url", final, execute)
 
     def wait(self, job_id: str, timeout: float | None = None) -> Job:
         if future := self._futures.get(job_id):
@@ -184,15 +212,15 @@ class Controller:
         jid, to = job.job_id, self.store.transition
         limits = sample.limits
         to(jid, JobState.validating)
-        if job.profile not in sample.profiles or job.profile.dynamic and not isinstance(sample, Resolved):
+        if job.profile not in sample.profiles:
             raise _Stop(JobState.rejected, f"{job.fixture_id}は{job.profile}プロファイルの対象外")
         companions: list[Resolved] = []
-        if job.profile.dynamic and isinstance(sample, Resolved):
+        if job.profile.dynamic:
             companions = self._admit_dynamic(job, sample, limits)
         check_cancel()
         to(jid, JobState.queued)
         execution: ExecutionResult | None = None
-        if job.profile.dynamic and isinstance(sample, Resolved):
+        if job.profile.dynamic:
             with self._vm_lock:
                 check_cancel()
                 self._admit_dynamic(job, sample, limits)  # 待っている間の緊急停止や差替えを見逃さない
@@ -204,7 +232,11 @@ class Controller:
         if execution:
             if execution.cleanup.status != "vm_destroyed":
                 raise _Stop(JobState.failed, "VMの破棄を確認できない。新規の動的ジョブを停止した")
-            if execution.stop_reason in ("runner_error", "not_started"):
+            submitted = isinstance(sample, Uploaded)
+            lost = submitted and execution.stop_reason == "runner_error" and execution.started
+            if lost:  # 検体がゲストを巻き込んで止まることはありうる。それまでの記録は捨てない
+                final, reason = JobState.partial, "ゲストが途中で応答しなくなった"
+            elif execution.stop_reason in ("runner_error", "not_started"):
                 raise _Stop(JobState.failed, f"実行基盤の失敗: {execution.cleanup.detail}")
             if execution.stop_reason in ("timeout", "cancelled"):
                 final = JobState.timed_out if execution.stop_reason == "timeout" else JobState.cancelled
@@ -225,6 +257,11 @@ class Controller:
             pipeline.screens(jid, execution, found)
             pipeline.memories(jid, execution, found)
             pipeline.debugger(job.points, found)
+            if isinstance(sample, Uploaded):
+                pipeline.not_synthetic(found, stored=False)
+            if execution.cut:
+                message = f"上限に達し、途中までの記録: {', '.join(execution.cut)}"
+                found.errors.append(Problem(component="runner", kind="limit", message=message))
         to(jid, JobState.reporting)
         if final is JobState.complete and any(e.kind != "unsupported" for e in found.errors):
             final, reason = JobState.partial, "一部の処理が失敗または上限に達した"
@@ -240,7 +277,7 @@ class Controller:
         self.store.audit("report", jid, sha256=digest)
         to(jid, final, reason)
 
-    def _admit_dynamic(self, job: Job, sample: Resolved, limits: Limits) -> list[Resolved]:
+    def _admit_dynamic(self, job: Job, sample: Resolved | Uploaded, limits: Limits) -> list[Resolved]:
         reasons: list[str] = []
         companions: list[Resolved] = []
         if lock := self.store.lockdown():
@@ -249,18 +286,31 @@ class Controller:
             reasons.append("実行バックエンドがない")
         else:
             reasons += self.backend.preflight(sample, limits)
-        try:
-            self.allowlist.resolve(job.fixture_id, job.variant)
-            companions = [self.allowlist.resolve(c, sample.variant) for c in sample.fixture.companions]
-        except (FixtureError, OSError) as e:
-            reasons.append(str(e))
+        if isinstance(sample, Uploaded):
+            if not self.store.execution_permitted():
+                reasons.append(NOT_PERMITTED)
+            if not sample.execute:
+                reasons.append("この検体の実行は頼まれていない")
+            if why := why_not_runnable(sample.read()):
+                reasons.append(why)
+        else:
+            try:
+                self.allowlist.resolve(job.fixture_id, job.variant)
+                companions = [self.allowlist.resolve(c, sample.variant) for c in sample.fixture.companions]
+            except (FixtureError, OSError) as e:
+                reasons.append(str(e))
         self.store.audit("preflight", job.job_id, passed=not reasons, reasons=reasons)
         if reasons:  # 別の方法（ホストやコンテナでの直接実行）に切り替えない
             raise _Stop(JobState.rejected, " / ".join(reasons))
         return companions
 
     def _execute(
-        self, job: Job, sample: Resolved, companions: list[Resolved], limits: Limits, cancel: threading.Event
+        self,
+        job: Job,
+        sample: Resolved | Uploaded,
+        companions: list[Resolved],
+        limits: Limits,
+        cancel: threading.Event,
     ) -> ExecutionResult:
         assert self.backend is not None
         self.store.audit("vm_start", job.job_id, environment=self.backend.environment(), sha256=sample.sha256)
@@ -318,6 +368,7 @@ class Controller:
                                                  method="guest_channel", basis=Basis.observed))  # fmt: skip
         report.execution = {
             "started": x.started, "stop_reason": x.stop_reason, "exit_code": x.exit_code, "truncated": x.truncated,
+            "cut": x.cut,
             "stdout": x.stdout[:4096].decode("utf-8", "replace"), "stdout_sha256": hashlib.sha256(x.stdout).hexdigest(),
             "vm_start_ms": x.vm_start_ms, "metrics": x.metrics, "cleanup": x.cleanup.model_dump(), "evidence": refs,
         }  # fmt: skip

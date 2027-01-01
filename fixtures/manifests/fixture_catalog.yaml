@@ -234,3 +234,43 @@ fixtures:
       bad_json: {path: data/malformed_static/bad.json, sha256: e08f4c88ac837a2479faf6851b328b5f1f3868a852785403eb875d2fd60fb870}
       truncated_zip: {path: data/malformed_static/truncated.zip, sha256: 529483759c2c734faaedf886cea5144c730696c608a45ac63a095367e68389f8}
       markup: {path: data/malformed_static/markup.json, sha256: f9ffd2074b44d1df8bfed7c05f0c8de27bbeb6e9cdf5a3cc6f8d8e9af07ff001}
+  - fixture_id: F20
+    name: output_flood
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F20_output_flood/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 40, max_artifacts: 64}
+    expected:
+      exit_code: 0
+      cleanup: vm_destroyed
+  - fixture_id: F21
+    name: process_burst
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F21_process_burst/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 40, max_artifacts: 64}
+    companions: [F00]
+    expected:
+      exit_code: 0
+      cleanup: vm_destroyed
+  - fixture_id: F22
+    name: file_burst
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F22_file_burst/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 40, max_artifacts: 64}
+    expected:
+      exit_code: 0
+      cleanup: vm_destroyed
+  - fixture_id: F23
+    name: crash
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F23_crash/main.c]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 40, max_artifacts: 64}
+    expected:
+      cleanup: vm_destroyed

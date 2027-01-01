@@ -24,6 +24,13 @@ from .reporting.misp import to_event
 from .reporting.similar import DEFAULT_THRESHOLD, similar
 from .reporting.stix import to_bundle
 
+CONDITIONS = """投入した検体を、この機器のVMで実行できるようにします。次を満たす機器でだけ承認してください。
+- 専用機で、仕事の鍵、認証情報、失って困るデータがない
+- 社内や家庭のほかの機器から切り離したネットワークにある
+- ホストのカーネル、CPUのマイクロコード、QEMUを更新している
+VMと囲いで隔離しますが、QEMU、KVM、カーネル、CPUの未知の欠陥は防げません。
+取り消すには sable execution deny を使います。"""
+
 
 def show(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=1, default=str))
@@ -41,9 +48,13 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--variant")
     a.add_argument("--profile", choices=[x.value for x in Profile], default="static")
     a.add_argument("--point", action="append", help="diagnosticで観測する公開関数。省くと登録済みのすべて")
-    a = s.add_parser("submit-file", help="手元のファイルを静的解析する（実行はしない）")
+    a = s.add_parser("submit-file", help="手元のファイルを解析する。--execute がなければ静的解析だけ")
     a.add_argument("path", type=Path)
     a.add_argument("--encrypted", action="store_true", help="暗号化ZIP。パスワードは端末で尋ねる")
+    a.add_argument("--execute", action="store_true", help="VMで実行する。この機器での承認（sable execution）も必要")
+    a = s.add_parser("execution", help="投入した検体を、この機器のVMで実行してよいか")
+    a.add_argument("action", choices=["status", "allow", "deny"])
+    a.add_argument("--note", default="", help="allow で必須。確認した内容（監査ログに残る）")
     s.add_parser("jobs", help="ジョブ一覧")
     a = s.add_parser("report", help="レポート")
     a.add_argument("job_id")
@@ -129,9 +140,16 @@ def run(a: argparse.Namespace) -> int:
             with a.path.open("rb") as f:
                 data = f.read(MAX_UPLOAD_BYTES + 1)
             password = getpass.getpass("ZIPのパスワード: ") if a.encrypted else ""
-            done = [c.wait(j.job_id) for j in c.submit_bytes(a.path.name, data, password)]
+            done = [c.wait(j.job_id) for j in c.submit_bytes(a.path.name, data, password, execute=a.execute)]
             show([j.model_dump() for j in done])
             return 0 if all(j.state is JobState.complete for j in done) else 1
+        elif a.command == "execution":
+            if a.action == "allow":
+                print(CONDITIONS, file=sys.stderr)
+                c.store.permit_execution(a.note)
+            elif a.action == "deny":
+                c.store.forbid_execution()
+            show({"execute_samples": c.store.execution_permitted()})
         elif a.command == "jobs":
             show([j.model_dump() for j in c.store.list_jobs()])
         elif a.command == "report":

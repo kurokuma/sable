@@ -1,0 +1,201 @@
+"""投入した検体の実行。二段の許可、対象の限定、記録の突合せ。実行バックエンドはテストダブル。"""
+
+import json
+import struct
+
+import pytest
+from fastapi.testclient import TestClient
+
+from sable.core import store as storing
+from sable.core.controller import Controller, Rejected
+from sable.core.fixtures import why_not_runnable
+from sable.core.models import Cleanup, ExecutionResult, JobState
+from sable.core.store import StoreError
+from sable.processing import behavior
+from sable.processing.integrity import check
+from sable.runners import protocol
+from sable.web.server import create_app
+
+AUTH = {"Authorization": "Bearer secret"}
+
+
+class Recorder:
+    """渡された検体を覚えるだけで、何も実行しない。"""
+
+    def __init__(self, **result):
+        self.ran, self.result = [], {"started": True, "stop_reason": "exited", "exit_code": 0} | result
+
+    def recover(self):
+        return []
+
+    def capabilities(self):
+        return None
+
+    def environment(self):
+        return {"backend": "fake"}
+
+    def preflight(self, sample, limits):
+        return []
+
+    def execute(self, sample, companions, limits, cancel, points=()):
+        self.ran.append((sample.guest_name, sample.sha256, companions, sample.mock_network, list(points)))
+        return ExecutionResult(**self.result, cleanup=Cleanup(status="vm_destroyed"))
+
+
+@pytest.fixture
+def lab(store, allow):
+    made = []
+
+    def build(**result):
+        made.append(Controller(store, allow, Recorder(**result)))
+        return made[-1]
+
+    yield build
+    for c in made:
+        c.close()
+
+
+@pytest.fixture
+def exe(allow):
+    return allow.resolve("F00", "x64").read()
+
+
+@pytest.mark.case("EXEC-01", "L0")
+def test_both_permits_are_needed(lab, store, exe, monkeypatch):
+    c = lab()
+    assert c.health()["policy"]["execute_samples"] is False
+    with pytest.raises(Rejected, match="承認"):
+        c.submit_bytes("a.exe", exe, execute=True)
+    with pytest.raises(StoreError):
+        store.permit_execution(" ")
+    store.permit_execution("試験")
+    (quiet,) = c.submit_bytes("a.exe", exe)  # 承認があっても、頼まれなければ静的解析だけ
+    assert c.wait(quiet.job_id, 60).profile == "static" and not c.backend.ran
+    (job,) = c.submit_bytes("a.exe", exe, execute=True)
+    job = c.wait(job.job_id, 60)
+    assert job.profile == "standard" and job.state is JobState.complete, job.reason
+    assert c.backend.ran == [("sample.exe", job.sample_sha256, [], False, [])]
+    r = store.get_report(job.job_id)
+    assert r.fixture_mode is False and r.execution and not any(i.synthetic for i in r.ioc_candidates)
+    with monkeypatch.context() as m:  # 保存データを別の機器へ移しても、承認は移らない
+        m.setattr(storing, "this_host", lambda: "other")
+        assert store.execution_permitted() is False
+    store.forbid_execution()
+    with pytest.raises(Rejected):
+        c.submit_bytes("a.exe", exe, execute=True)
+    kinds = [e["kind"] for e in store.audit_log()]
+    assert {"execution_permitted", "execution_forbidden", "vm_start", "submission_rejected"} <= set(kinds)
+
+
+@pytest.mark.case("EXEC-01", "L0")
+def test_permit_withdrawn_while_waiting(lab, store, exe):
+    c = lab()
+    store.permit_execution("試験")
+    with c._vm_lock:
+        (job,) = c.submit_bytes("a.exe", exe, execute=True)
+        while store.get_job(job.job_id).state is not JobState.queued:
+            pass
+        store.forbid_execution()
+    assert c.wait(job.job_id, 60).state is JobState.rejected and not c.backend.ran
+
+
+@pytest.mark.case("EXEC-02", "L0")
+def test_only_x64_programs(lab, store, allow, exe):
+    c = lab()
+    store.permit_execution("試験")
+    at = struct.unpack_from("<I", exe, 60)[0]
+    dll = bytearray(exe)
+    dll[at + 23] |= 0x20
+    for data, why in ((allow.resolve("F00", "x86").read(), "x64"), (allow.resolve("F00", "arm64").read(), "x64"),
+                      (bytes(dll), "DLL"), (b"text" * 30, "PE"), (b"MZ" + b"\xff" * 200, "壊れて"),
+                      (exe[:at + 10], "壊れて"), (b"MZ", "PE")):  # fmt: skip
+        assert why in (why_not_runnable(data) or "")
+        with pytest.raises(Rejected, match=why):
+            c.submit_bytes("a.exe", data, execute=True)
+    assert why_not_runnable(exe) is None and not c.backend.ran
+
+
+@pytest.mark.case("EXEC-01", "L0")
+def test_web_needs_an_explicit_request(lab, store, exe):
+    c = lab()
+    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
+        ask = AUTH | {"X-SABLE-Execute": "1"}
+        assert web.post("/api/v1/uploads", headers=ask, content=exe).status_code == 422
+        c.allow_url = True
+        refused = web.post("/api/v1/urls", headers=AUTH, json={"url": "https://a.invalid/", "execute": True})
+        assert refused.status_code == 422 and "承認" in refused.json()["detail"]
+        store.permit_execution("試験")
+        for headers, profile in ((AUTH, "static"), (AUTH | {"X-SABLE-Execute": "yes"}, "static"), (ask, "standard")):
+            (job,) = web.post("/api/v1/uploads", headers=headers, content=exe).json()
+            assert job["profile"] == profile
+            c.wait(job["job_id"], 60)
+    assert len(c.backend.ran) == 1
+
+
+@pytest.mark.case("EXEC-03", "L0")
+def test_guest_that_dies_keeps_its_records(lab, store, exe):
+    store.permit_execution("試験")
+    c = lab(stop_reason="runner_error", exit_code=None, stdout=b"before", cut=["stdout"])
+    (job,) = c.submit_bytes("a.exe", exe, execute=True)
+    job = c.wait(job.job_id, 60)
+    r = store.get_report(job.job_id)
+    assert job.state is JobState.partial and "応答" in job.reason and r.execution["stdout"] == "before"
+    assert any("stdout" in e.message for e in r.errors)
+    assert (
+        c.wait(c.submit("F00", "x64", "standard").job_id, 60).state is JobState.failed
+    )  # 登録済みの検体では基盤の失敗
+    assert store.lockdown() is None
+
+
+# --- 記録の突合せ。偽の記録はすべて合成したもので、検体にVM内の記録を書き換えさせてはいない ---
+def rows(*events):
+    numbers = {}
+    out = []
+    for pid, call, more in events:
+        n = more.pop("n", numbers.get(pid, 0))
+        numbers[pid] = n + 1
+        out.append(json.dumps({"n": n, "t": more.pop("t", 100), "p": pid, "h": 4, "c": call} | more).encode())
+    return behavior.run(behavior.pack(b"\n".join(out), b""), [])["calls"]
+
+
+START = (8, "ProcessStart", {"path": "a.exe"})
+END = (8, "NtTerminateProcess", {"self": 1, "code": 0})
+FLOW = {"protocol": "tcp", "destination": "192.0.2.10", "destination_port": 80}
+SPAWN = (8, "NtCreateUserProcess", {"s": "00000000", "child": 12})
+CHILD = (12, "ProcessStart", {"path": "b.exe"})
+CONNECT = (8, "NtDeviceIoControlFile", {"op": 1, "socket": 4, "s": "00000103", "address": "[::ffff:192.0.2.10]:80"})
+
+
+def copy(events):
+    return [(p, c, dict(m)) for p, c, m in events]
+
+
+@pytest.mark.case("EXEC-04", "L1")
+@pytest.mark.parametrize("events,flows,code,why", [
+    ([START, END, (8, "NtOpenKey", {"n": 1, "s": "00000000", "path": "k"})], [], 0, "通し番号"),
+    ([START, (8, "NtOpenKey", {"t": 9999, "s": "00000000", "path": "k"}), END], [], 0, "時刻"),
+    ([START, START, END], [], 0, "重複"),
+    ([START, (16, "NtOpenKey", {"s": "00000000", "path": "k"}), END], [], 0, "開始の記録がない"),
+    ([START, CHILD, END], [], 0, "起動した記録がない"),
+    ([START, END], [FLOW], 0, "接続の記録がない"),
+    ([START, END], [], 3, "終了コード"),
+])  # fmt: skip
+def test_forged_records_are_noticed(events, flows, code, why):
+    got = check(rows(*copy(events)), flows, (0, 1000), code, False)
+    assert got["status"] == "inconsistent" and why in "".join(got["findings"]) and "証拠にはならない" in got["note"]
+
+
+@pytest.mark.case("EXEC-04", "L1")
+def test_honest_records_are_consistent():
+    events = copy([START, SPAWN, CHILD, CONNECT, END])
+    assert check(rows(*events), [FLOW], (0, 1000), 0, False) | {"note": ""} == {
+        "status": "consistent", "findings": [], "note": ""}  # fmt: skip
+    # 途中までの記録では、ないことを食い違いと言わない
+    assert check(rows(*copy([START, CHILD])), [FLOW], (0, 1000), 5, True)["status"] == "incomplete"
+
+
+@pytest.mark.case("EXEC-04", "L1")
+def test_cut_notice_is_a_known_frame():
+    d = protocol.Decoder()
+    frame = protocol.HEADER.pack(protocol.MAGIC, protocol.Kind.CUT, 0, 1) + bytes([protocol.Kind.EVENTS])
+    assert d.feed(frame) == [(protocol.Kind.CUT, bytes([7]))]

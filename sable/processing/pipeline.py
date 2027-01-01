@@ -28,7 +28,7 @@ from ..core.models import (
 )  # fmt: skip
 from ..plugins import cape
 from ..plugins.configs import PARSERS
-from . import behavior, debug, memory, suricata_scan
+from . import behavior, debug, integrity, memory, suricata_scan
 from .run import Outcome, analyze
 
 MAX_DEPTH = 2
@@ -63,7 +63,7 @@ class Result:
         self.errors.append(Problem(component=component, kind=kind, message=o.message[:4096]))
 
 
-def not_synthetic(r: Result) -> None:
+def not_synthetic(r: Result, stored: bool = True) -> None:
     """利用者が投入した検体から読んだもの。合成データの印を外し、現実の値として扱う。"""
     for i in r.iocs:
         i.synthetic = False
@@ -73,7 +73,7 @@ def not_synthetic(r: Result) -> None:
         y["synthetic"] = False
     for m in r.matches:
         m.synthetic = m.synthetic and m.engine == "yara"  # fixture用のルールに当たったことは残す
-    for e in r.events:
+    for e in r.events if stored else []:  # 投入されたPCAPから起こしたもの。VMで観測した記録には触れない
         e.origin, e.observed_or_inferred = Origin.pcap, Basis.derived
 
 
@@ -597,6 +597,7 @@ def observe(job_id: str, x: ExecutionResult, r: Result) -> None:
     def utc(mono: int) -> datetime | None:
         return guest_time(x, mono)
 
+    clock = (x.clock_start[0], x.clock_end[0]) if x.clock_start and x.clock_end else None
     names: dict[int, str] = {}
     parents: dict[int, int] = {}
     for c in calls["events"]:
@@ -605,8 +606,15 @@ def observe(job_id: str, x: ExecutionResult, r: Result) -> None:
         elif c["call"] == "NtCreateUserProcess" and c["outcome"] == "success" and "child" in c["parameters"]:
             parents.setdefault(c["parameters"]["child"], c["pid"])
     complete = not (calls["malformed"] or calls["missing"] or calls["omitted"] or net["omitted"] or x.truncated
+                    or {"events", "pcap"} & set(x.cut)
                     or x.packets_lost) and net["complete"] and x.clock_end is not None  # fmt: skip
     level: Any = "full" if complete else "partial"
+    kept = integrity.check(calls, net["flows"], clock, x.exit_code, not complete)
+    r.coverage["record_check"] = kept
+    if kept["findings"]:
+        r.errors.append(Problem(component="record_check", kind="error",
+                                message=("記録に食い違いがある: " + "、".join(kept["findings"]))[:900]))  # fmt: skip
+        level = "partial"
     log, pcap = sha256(x.events), sha256(x.pcap)
     found: list[Event] = []
     for c in calls["events"]:

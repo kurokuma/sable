@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -126,6 +127,18 @@ class Resolved(Model):
     def profiles(self) -> list[Profile]:
         return self.fixture.profiles
 
+    @property
+    def guest_name(self) -> str:
+        return f"{self.fixture.fixture_id}.exe"
+
+    @property
+    def points(self) -> Sequence[str]:
+        return self.fixture.points
+
+    @property
+    def mock_network(self) -> bool:
+        return self.fixture.fixture_id == "F07"
+
     def read(self) -> bytes:
         """照合した内容そのものを返す。確認後の差替えを避けるため読込みは一度だけ。"""
         return _read_verified(self.path, self.sha256)
@@ -136,19 +149,47 @@ MAX_UPLOAD_BYTES = 32 << 20
 
 
 class Uploaded:
-    """利用者が投入した検体。静的解析だけに使い、VMへ渡す経路を持たない。"""
+    """利用者が投入した検体。中身は信用しない。
 
-    variant, kind = "file", "upload"
-    profiles = [Profile.static]
-    limits = Limits()
+    execute は、利用者がこの一件の実行を求めたこと。これだけでは実行せず、機器の承認を Controller が別に確かめる。
+    """
 
-    def __init__(self, name: str, data: bytes, source: Literal["upload", "archive", "url"], origin: str = "") -> None:
+    kind, guest_name, mock_network = "upload", "sample.exe", False
+    points: Sequence[str] = ()
+
+    def __init__(
+        self,
+        name: str,
+        data: bytes,
+        source: Literal["upload", "archive", "url"],
+        origin: str = "",
+        execute: bool = False,
+    ) -> None:
+        self.execute = execute
+        self.variant = "x64" if execute else "file"
+        self.profiles = [Profile.static, Profile.standard] if execute else [Profile.static]
+        self.limits = Limits(max_artifacts=64)
         self.name, self.source, self.origin = name[:512], source, origin[:4096]
         self.sha256, self.size = sha256(data), len(data)
         self._data = data
 
     def read(self) -> bytes:
         return self._data
+
+
+def why_not_runnable(data: bytes) -> str | None:
+    """VMで実行できる形か。動くことの保証ではなく、明らかに動かないものを先に断る。"""
+    if data[:2] != b"MZ" or len(data) < 64:
+        return "Windowsの実行ファイル（PE）ではない"
+    at = int.from_bytes(data[60:64], "little")
+    head = data[at : at + 26]
+    if len(head) < 26 or head[:4] != b"PE\0\0":
+        return "PEヘッダーが壊れている"
+    if int.from_bytes(head[4:6], "little") != 0x8664 or head[24:26] != b"\x0b\x02":
+        return "x64版ではない。32bit版とARM64版の実行には対応していない"
+    if int.from_bytes(head[22:24], "little") & 0x2000:
+        return "DLLの実行には対応していない"
+    return None
 
 
 def sha256(data: bytes) -> str:

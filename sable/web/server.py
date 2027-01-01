@@ -65,6 +65,7 @@ class SummaryRequest(Model):
 class UrlSubmission(Model):
     url: Annotated[str, Field(max_length=4096)]
     password: Annotated[str, Field(max_length=1024)] = ""
+    execute: bool = False
 
 
 def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
@@ -164,15 +165,16 @@ def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
                 raise HTTPException(413, "大きさが上限を超える")
         name = unquote(request.headers.get("x-sable-name", ""))[:512]
         password = unquote(request.headers.get("x-sable-password", ""))
+        execute = request.headers.get("x-sable-execute") == "1"
         try:
-            return await run_in_threadpool(c.submit_bytes, name, bytes(body), password)
+            return await run_in_threadpool(c.submit_bytes, name, bytes(body), password, execute=execute)
         except Rejected as e:
             raise HTTPException(422, str(e)) from None
 
     @api.post("/api/v1/urls", status_code=202, dependencies=private)
     def submit_url(body: UrlSubmission) -> Any:
         try:
-            return c.submit_url(body.url.strip(), body.password)
+            return c.submit_url(body.url.strip(), body.password, body.execute)
         except Rejected as e:
             raise HTTPException(422, str(e)) from None
 

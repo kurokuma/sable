@@ -99,7 +99,7 @@ def _event(row: dict[str, Any], start: int, size: int) -> dict[str, Any]:
 def _calls(data: bytes) -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     numbers: dict[int, set[int]] = {}
-    malformed = omitted = at = 0
+    malformed = omitted = repeated = at = 0
     for line in data.split(b"\n"):
         start, at = at, at + len(line) + 1
         if not line:
@@ -110,14 +110,16 @@ def _calls(data: bytes) -> dict[str, Any]:
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             malformed += 1
             continue
-        numbers.setdefault(event["pid"], set()).add(number)
+        seen = numbers.setdefault(event["pid"], set())
+        repeated += number in seen
+        seen.add(number)
         if len(events) < MAX_EVENTS:
             events.append(event)
         else:
             omitted += 1
-    missing = sum(max(seen) + 1 - len(seen) for seen in numbers.values())
+    missing = sum(max(n) + 1 - len(n) for n in numbers.values())
     return {"events": sorted(events, key=lambda e: e["ns"]), "malformed": malformed, "missing": missing,
-            "omitted": omitted}  # fmt: skip
+            "omitted": omitted, "repeated": repeated}  # fmt: skip
 
 
 def _packet(frame: bytes) -> tuple[str, str, int, str, int, bytes, int] | None:

@@ -29,12 +29,14 @@
 <ul id="picked" hidden></ul>
 <div class="row"><label class="field grow">ZIPのパスワード<input id="zip-password" autocomplete="off" spellcheck="false" placeholder="暗号化ZIPの場合だけ。例: infected"></label>
 <button class="primary" id="send-file" disabled>解析する</button></div>
-<p class="note">静的解析だけを行い、実行はしません。暗号化ZIPは隔離したプロセスで展開し、中のファイルごとに解析します。</p>
+<div class="run"></div>
+<p class="note">暗号化ZIPは隔離したプロセスで展開し、中のファイルごとに解析します。</p>
 </form>
 <form id="way-url" hidden>
 <div class="row"><label class="field grow">検体のURL<input id="url" type="url" required spellcheck="false" autocomplete="off" placeholder="https://"></label>
 <label class="field">ZIPのパスワード<input id="url-password" autocomplete="off" spellcheck="false" placeholder="必要な場合だけ"></label>
 <button class="primary" id="send-url">取得して解析</button></div>
+<div class="run"></div>
 <p class="note" id="url-note"></p>
 </form>
 <form id="way-fixture" hidden>
@@ -42,7 +44,7 @@
 <label class="field">版<select id="variant"></select></label>
 <label class="field">解析方法<select id="profile"></select></label>
 <button class="primary">解析する</button></div>
-<p class="note">ソースから作った無害な検体です。VMで実行できるのは、この検体だけです。</p>
+<p class="note">ソースから作った無害な検体です。VMで実行しても害はありません。</p>
 </form>
 </section>
 <section aria-labelledby="jobs-title">

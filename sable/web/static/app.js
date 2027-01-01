@@ -104,12 +104,22 @@ function arrived(jobs) {
   if (jobs.length === 1) location.hash = `#/job/${jobs[0].job_id}`;
   else guard(list)();
 }
+// 投入した検体の実行。機器で承認されていなければ選べず、送るたびに選び直す
+function offerRun(form) {
+  const on = policy.execute_samples;
+  const box = h("input", { type: "checkbox", disabled: !on });
+  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版のEXEだけで、外部へは通信しません。" :
+    "静的解析だけを行います。投入した検体の実行は、この機器では承認されていません（sable execution allow）。");
+  $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), note);
+}
+const running = (form) => $(form).querySelector(".run input").checked;
 const submitting = (form, work) => {
   $(form).onsubmit = async (e) => {
     e.preventDefault();
     const button = e.submitter ?? $(form).querySelector(".primary");
     button.disabled = true;
     await guard(work)();
+    if (form !== "way-fixture") offerRun(form);
     button.disabled = form === "way-file" ? !files.length : form === "way-url" && !policy.url_fetch;
   };
 };
@@ -118,6 +128,7 @@ submitting("way-file", async () => {
   while (files.length) {
     const headers = { "X-SABLE-Name": encodeURIComponent(files[0].name) };
     if ($("zip-password").value) headers["X-SABLE-Password"] = encodeURIComponent($("zip-password").value);
+    if (running("way-file")) headers["X-SABLE-Execute"] = "1";
     try {
       done.push(...await (await request("/uploads", { method: "POST", headers, body: files[0] })).json());
     } catch (e) {
@@ -130,7 +141,7 @@ submitting("way-file", async () => {
   arrived(done);
 });
 submitting("way-url", async () => {
-  arrived(await post("/urls", { url: $("url").value, password: $("url-password").value }));
+  arrived(await post("/urls", { url: $("url").value, password: $("url-password").value, execute: running("way-url") }));
   $("url").value = $("url-password").value = "";
 });
 submitting("way-fixture", async () => {
@@ -224,12 +235,13 @@ const found = (r) => r.configs.filter((c) => ["ok", "partial"].includes(c.status
 const open = (tab) => () => { location.hash = `#/job/${current.job.job_id}/${tab}`; };
 
 function overview(r) {
-  const x = r.execution, o = r.coverage.observation, hits = r.matches.filter((m) => m.status === "match");
-  const reasons = { exited: "正常に終了", timeout: "時間上限で停止", cancelled: "中止", limit: "出力量の上限で停止" };
+  const x = r.execution, o = r.coverage.observation, check = r.coverage.record_check, hits = r.matches.filter((m) => m.status === "match");
+  const reasons = { exited: "正常に終了", timeout: "時間上限で停止", cancelled: "中止", limit: "出力量の上限で停止", runner_error: "ゲストが応答しなくなった" };
   const count = (name, n, tab, filter) => h("button", { type: "button", disabled: !n,
     onclick: () => { if (filter) view.category = filter; open(tab)(); } }, h("b", {}, n), name);
   const of = (c) => r.behavior.filter((e) => e.category === c && loud(e)).length;
   return h("div", { className: "stack" },
+    x && !r.fixture_mode && h("p", { className: "panel note" }, "検体はVM内の記録を偽造できます。食い違いが見つからないことは、記録が本物である証拠にはなりません。"),
     x && h("section", { className: "panel counts" },
       count("プロセス", r.behavior.filter((e) => e.action === "process_start").length, "behavior", "process"),
       count("ファイル操作", of("file"), "behavior", "file"), count("レジストリ操作", of("registry"), "behavior", "registry"),
@@ -244,6 +256,7 @@ function overview(r) {
       ["取得元", r.sample.origin], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
+      ["記録の突合せ", check && { consistent: "食い違いなし", incomplete: "記録が途中までなので、一部だけ確認", inconsistent: `食い違いあり\n${check.findings.join("\n")}` }[check.status]],
       ["対象外", x && "Win32 APIの呼出し、主要なもの以外のシステムコール"], ["Windows", x && r.environment.windows_build]])),
     r.errors.length ? panel("制約と問題", h("ul", { className: "list" }, r.errors.map((e) =>
       h("li", {}, e.message, h("small", {}, `${e.component} · ${e.kind === "unsupported" ? "未対応" : e.kind}`))))) : null));
@@ -556,7 +569,7 @@ async function system() {
   $("health").replaceChildren(...[
     panel("状態", facts([["静的解析", health.static_analysis ? "使える" : `使えない: ${health.static_reason}`],
       ["VMでの実行", health.dynamic_analysis ? "使える" : `使えない\n${health.dynamic_reasons.join("\n")}`],
-      ["実行できる検体", "登録済みの無害な検体だけ"], ["URLからの取得", health.policy.url_fetch ? "有効" : "無効"],
+      ["実行できる検体", health.policy.execute_samples ? "登録済みの検体と、投入時に実行を選んだ検体" : "登録済みの無害な検体だけ"], ["URLからの取得", health.policy.url_fetch ? "有効" : "無効"],
       ["VMの外部通信", "なし"], ["ホストとの共有", "なし"], ["SABLEの版", health.version]])),
     caps && panel("観測できるもの", facts(Object.entries(names).map(([k, v]) => [v, yes[caps[k]]]))),
     caps?.limitations.length ? panel("制限", h("ul", { className: "list" }, caps.limitations.map((t) => h("li", {}, t)))) : null].filter(Boolean));
@@ -583,9 +596,11 @@ guard(async () => {
   const light = (name, on) => h("span", { className: "light" + (on ? "" : " off") }, `${name}${on ? "" : " 停止中"}`);
   $("lights").replaceChildren(light("静的解析", health.static_analysis), light("VM実行", health.dynamic_analysis));
   $("drop-note").textContent = `1件${size(policy.max_upload_bytes)}まで。EXE、DLL、ZIP、PCAPなど`;
-  $("url-note").textContent = policy.url_fetch ? "このサーバーが直接取得するので、接続元のIPアドレスが相手に伝わります。内部のアドレスには接続しません。取得したものは静的解析だけを行います。" :
+  $("url-note").textContent = policy.url_fetch ? "このサーバーが直接取得するので、接続元のIPアドレスが相手に伝わります。内部のアドレスには接続しません。" :
     "URLからの取得は無効です。sable serve --allow-url で起動すると使えます。";
   $("send-url").disabled = !policy.url_fetch;
+  offerRun("way-file");
+  offerRun("way-url");
   fixtures = await get("/fixtures");
   $("fixture").replaceChildren(...fixtures.map((f) => h("option", { value: f.fixture_id }, `${f.fixture_id} ${f.name}`)));
   $("fixture").onchange();

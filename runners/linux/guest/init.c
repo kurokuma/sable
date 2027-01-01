@@ -32,7 +32,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
-enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY };
+enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY, CUT, KINDS };
 enum { RUN, PROBE, HANG, FLOOD };
 #define CHUNK (32 << 10)
 #define GUEST_UID 1000
@@ -46,7 +46,23 @@ static void off(void) {
     for (;;) pause();
 }
 
+// 種類ごとの上限。一つの種類を溢れさせても、ほかの記録を押し出せない。合計はホスト側の上限（models.py）より小さくする。
+static const uint32_t ROOM[KINDS] = {[OUT] = 1 << 20, [ERR] = 1 << 20, [TRACE] = 4 << 20, [EVENTS] = 10 << 20, [PCAP] = 4 << 20,
+                                     [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 5 << 20};
+static int unlimited;  // 上限を試す自己診断だけ
+
 static void send_frame(uint8_t kind, const void *data, uint32_t size) {
+    static uint32_t sent[KINDS];
+    static uint8_t full[KINDS];
+    if (ROOM[kind] && !unlimited) {
+        if (full[kind]) return;  // 抜けた後の続きを送ると、途中が欠けた記録を完全に見せてしまう
+        if (sent[kind] + size > ROOM[kind]) {
+            full[kind] = 1;
+            send_frame(CUT, &kind, 1);
+            return;
+        }
+        sent[kind] += size;
+    }
     uint8_t frame[8 + CHUNK];
     frame[0] = 0x5A, frame[1] = kind, frame[2] = frame[3] = 0;
     memcpy(frame + 4, &size, 4);
@@ -476,7 +492,7 @@ int main(void) {
     if (head.mode != RUN) {
         send_frame(READY, "", 0);
         if (head.mode == PROBE) probe(scratch), finish(0, 0);
-        if (head.mode == FLOOD) memset(buffer, 'A', sizeof buffer);
+        if (head.mode == FLOOD) memset(buffer, 'A', sizeof buffer), unlimited = 1;
         for (;;) head.mode == FLOOD ? send_frame(OUT, buffer, sizeof buffer) : (void)sleep(1);
     }
 
@@ -485,7 +501,7 @@ int main(void) {
     prepare_root();
     for (uint32_t i = 0; i < head.count; ++i) {
         files[i].name[31] = 0;
-        need(!strchr(files[i].name, '/') && files[i].name[0] != '.' && files[i].size <= 1 << 20, "fixture entry");
+        need(!strchr(files[i].name, '/') && files[i].name[0] != '.' && files[i].size <= 32 << 20, "fixture entry");
         copy_file(disk, files[i].name, files[i].offset, files[i].size);
     }
     int packets = capture(), files_written = watch_files();

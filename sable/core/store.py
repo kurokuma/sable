@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import tempfile
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS backend(name TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, job_id TEXT, kind TEXT NOT NULL,
   detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lockdown(id INTEGER PRIMARY KEY CHECK(id=1), at TEXT NOT NULL, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS execution_permit(id INTEGER PRIMARY KEY CHECK(id=1), at TEXT NOT NULL, host TEXT NOT NULL,
+  note TEXT NOT NULL);
 PRAGMA user_version=1;
 """
 
@@ -43,6 +46,15 @@ VERSION = 1
 
 class StoreError(Exception):
     pass
+
+
+def this_host() -> str:
+    """この機器の識別。元の番号は残さない。"""
+    try:
+        name = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        name = ""
+    return sha256(b"sable-host:" + (name or platform.node()).encode())
 
 
 class Store:
@@ -106,6 +118,24 @@ class Store:
         with self._tx() as db:
             db.execute("DELETE FROM lockdown")
         self.audit("lockdown_released", note=operator_note)
+
+    # --- 投入した検体を実行してよい機器か。利用者の承認で、別の機器へ保存データを移しても引き継がない ---
+    def permit_execution(self, operator_note: str) -> None:
+        if not operator_note.strip():
+            raise StoreError("承認には確認内容の記録が必要")
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO execution_permit VALUES(1,?,?,?)",
+                       (utcnow().isoformat(), this_host(), operator_note))  # fmt: skip
+        self.audit("execution_permitted", note=operator_note)
+
+    def forbid_execution(self) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM execution_permit")
+        self.audit("execution_forbidden")
+
+    def execution_permitted(self) -> bool:
+        rows = self._rows("SELECT host FROM execution_permit")
+        return bool(rows) and rows[0][0] == this_host()
 
     # --- blob ---
     def used_bytes(self) -> int:

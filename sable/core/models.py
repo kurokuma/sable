@@ -51,7 +51,7 @@ TRANSITIONS: dict[JobState, set[JobState]] = {
     JobState.accepted: {JobState.validating} | _ABORT,
     JobState.validating: {JobState.queued, JobState.rejected} | _ABORT,
     # 静的解析だけのジョブは running を経由しない
-    JobState.queued: {JobState.running, JobState.processing} | _ABORT,
+    JobState.queued: {JobState.running, JobState.processing, JobState.rejected} | _ABORT,
     JobState.running: {JobState.processing, JobState.timed_out} | _ABORT,
     JobState.processing: {JobState.reporting, JobState.timed_out} | _ABORT,
     JobState.reporting: {JobState.complete, JobState.partial, JobState.timed_out} | _ABORT,
@@ -99,7 +99,7 @@ class Limits(Model):
     vcpus: int = Field(default=2, ge=1, le=4)
     scratch_mib: int = Field(default=2048, ge=16, le=8192)
     max_processes: int = Field(default=256, ge=8, le=1024)
-    max_log_bytes: int = Field(default=24 << 20, ge=1024, le=64 << 20)
+    max_log_bytes: int = Field(default=36 << 20, ge=1024, le=64 << 20)
     max_artifacts: int = Field(default=32, ge=0, le=256)
     max_artifact_bytes: int = Field(default=8 << 20, ge=0, le=64 << 20)
 
@@ -265,6 +265,8 @@ class ExecutionResult(Model):
     packets_lost: int = 0
     truncated: bool = False
     dropped_frames: int = 0
+    cut: list[str] = []
+    """ゲストが、種類ごとの上限で途中から捨てた記録。ほかの種類の記録は続いている。"""
     vm_start_ms: int | None = None
     metrics: dict[str, int] = {}
     """ホスト側で測った値。実行時間、破棄時間、QEMUの最大RSSとCPU時間。"""

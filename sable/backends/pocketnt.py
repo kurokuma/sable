@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..core.fixtures import Resolved
+from ..core.fixtures import Resolved, Uploaded
 from ..core.models import Availability, Capabilities, ExecutionResult, Limits
 from ..core.policy import DriveSpec, VMSpec, check_host, check_spec
 from ..runners import jail, protocol, qemu
@@ -81,7 +81,7 @@ class PocketNT:
                 failed.append(f"{job.name}: {c.detail}")
         return failed
 
-    def preflight(self, sample: Resolved, limits: Limits) -> list[str]:
+    def preflight(self, sample: Resolved | Uploaded, limits: Limits) -> list[str]:
         bad = self._blocked()
         if sample.variant != "x64":
             bad.append(f"{sample.variant}版の実行は未対応")
@@ -90,13 +90,13 @@ class PocketNT:
         return bad
 
     def _prepare(
-        self, job: Path, sample: Resolved, companions: list[Resolved], limits: Limits, points: Sequence[str]
+        self, job: Path, sample: Resolved | Uploaded, companions: list[Resolved], limits: Limits, points: Sequence[str]
     ) -> VMSpec:
         guest: GuestFiles = load_guest(self.guest_dir)
         base, _ = load_base(self.base_dir)
-        files = [(f"{r.fixture.fixture_id}.exe", r.read()) for r in [sample, *companions]]
-        flags = protocol.FLAG_MOCK_NETWORK if sample.fixture.fixture_id == "F07" else 0
-        if not set(points) <= set(sample.fixture.points):
+        files = [(r.guest_name, r.read()) for r in [sample, *companions]]
+        flags = protocol.FLAG_MOCK_NETWORK if sample.mock_network else 0
+        if not set(points) <= set(sample.points):
             raise ImageError("fixtureに登録されていない観測点")
         flags |= protocol.point_flags(points)
         fixture, scratch = job / "fixture.img", job / "scratch.img"
@@ -113,7 +113,7 @@ class PocketNT:
 
     def execute(
         self,
-        sample: Resolved,
+        sample: Resolved | Uploaded,
         companions: list[Resolved],
         limits: Limits,
         cancel: threading.Event,

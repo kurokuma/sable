@@ -14,6 +14,7 @@ WORDS = {
     "ja": {"title": "解析レポート",
            "notice": "これは無害なfixtureによる合成データであり、現実の脅威ではない。",
            "uploaded": "利用者が投入した検体の静的解析。実行はしていない。",
+           "uploaded_ran": "利用者が投入した検体を、使い捨てのVMで実行した記録。検体はVM内の記録を偽造できる。",
            "verdict": "良性・悪性の判定はしていない。",
            "summary": "要約", "facts": "要約の根拠",
            "overview": "解析の条件", "execution": "実行", "errors": "エラーと制約",
@@ -24,6 +25,7 @@ WORDS = {
            "none": "なし", "more": "件を省略"},
     "en": {"title": "Analysis report", "notice": "Synthetic data from harmless fixtures; not a real-world threat.",
            "uploaded": "Static analysis of a submitted sample. It was not run.",
+           "uploaded_ran": "A submitted sample, run in a disposable VM. The sample can forge records made inside it.",
            "verdict": "No benign/malicious verdict was made.",
            "summary": "Summary", "facts": "Evidence for the summary",
            "overview": "Conditions", "execution": "Execution",
@@ -142,7 +144,7 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
         table("artifacts", ["kind", "name", "size", "sha256", "parent"],
               [[a.kind, a.name, a.size, a.sha256, a.parent_sha256] for a in r.artifacts]),
     ]  # fmt: skip
-    notice = w["notice" if r.fixture_mode else "uploaded"]
+    notice = w["notice" if r.fixture_mode else "uploaded_ran" if r.execution else "uploaded"]
     return (
         f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '
         f"content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">"

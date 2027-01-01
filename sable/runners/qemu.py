@@ -107,6 +107,7 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
         for k in (Kind.STDOUT, Kind.STDERR, Kind.TRACE, Kind.EVENTS, Kind.PCAP, Kind.SCREEN, Kind.FILES, Kind.MEMORY)
     }
     clocks: list[tuple[int, int, int]] = []
+    cut: list[str] = []
     total = dropped = 0
     exit_code: int | None = None
     started, ready = False, 0.0
@@ -173,6 +174,11 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
                         if len(payload) != CLOCK.size or len(clocks) >= 2:
                             raise ProtocolError("時刻通知が不正")
                         clocks.append(CLOCK.unpack(payload))
+                    elif kind is Kind.CUT:
+                        which = Kind._value2member_map_.get(payload[0]) if len(payload) == 1 else None
+                        if which not in sinks or which.name.lower() in cut:
+                            raise ProtocolError("上限の通知が不正")
+                        cut.append(which.name.lower())
                     elif kind is Kind.ERROR:
                         detail = "ゲスト初期化エラー: " + payload[:200].decode("ascii", "replace")
                         done = True
@@ -216,5 +222,5 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
         files=bytes(sinks[Kind.FILES]), memory=bytes(sinks[Kind.MEMORY]),
         clock_start=clocks[0][:2] if clocks else None, clock_end=clocks[1][:2] if len(clocks) > 1 else None,
         packets_lost=clocks[-1][2] if clocks else 0, truncated=dropped > 0,
-        dropped_frames=dropped, vm_start_ms=vm_start_ms, metrics=metrics, cleanup=cleanup,
+        dropped_frames=dropped, cut=cut, vm_start_ms=vm_start_ms, metrics=metrics, cleanup=cleanup,
     )  # fmt: skip

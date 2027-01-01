@@ -72,7 +72,7 @@ def run(c, fixture="F00", profile=Profile.standard):
 @pytest.mark.case("T00-01", "L1")
 def test_build_manifest_verifies_every_pe(allow):
     pes = [f for f in allow.catalog.fixtures if f.fixture_kind == "benign_pe"]
-    assert len(pes) == 11
+    assert len(pes) == 15
     for f in pes:
         assert f.variants == ["x64", "x86", "arm64"]
         for v in f.variants:
