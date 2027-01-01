@@ -107,19 +107,43 @@ def members(job_dir: Path) -> list[int]:
     return found
 
 
+def _identity(pid: int) -> tuple[str, str, int] | None:
+    """状態、開始時刻、親。開始時刻が違えば、番号が再利用された別のプロセス。"""
+    try:
+        rest = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return rest[0], rest[19], int(rest[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def kill(job_dir: Path, wait: float = 10) -> bool:
-    """すべて終わらせ、残っていないことを確かめる。"""
+    """すべて終わらせ、残っていないことを確かめる。
+
+    終了処理に入ったプロセスは、消える前にコマンドラインが読めなくなる。名前で探すだけでは消えたと誤るので、
+    一度見つけたものは番号と開始時刻で最後まで追う。自分の子だけは、終了済みで回収を待つ状態を「消えた」とみなす。
+    """
     deadline = time.monotonic() + wait
-    while left := members(job_dir):
-        for pid in left:
+    tracked: dict[int, str] = {}
+    while True:
+        inner = qemu_pid(job_dir)
+        found = members(job_dir)
+        for pid in [*found, *([inner] if inner else [])]:
+            if (now := _identity(pid)) and pid not in tracked:
+                tracked[pid] = now[1]
+        for pid in found:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 continue
+        for pid, started in list(tracked.items()):
+            now = _identity(pid)
+            if now is None or now[1] != started or (now[0] == "Z" and now[2] == os.getpid()):
+                del tracked[pid]
+        if not tracked and not members(job_dir):
+            return True
         if time.monotonic() > deadline:
             return False
         time.sleep(0.01)
-    return True
 
 
 def qemu_pid(job_dir: Path) -> int | None:

@@ -26,11 +26,15 @@ from ..core.models import (
     Screenshot,
     Subject,
 )  # fmt: skip
+from ..plugins import cape
 from ..plugins.configs import PARSERS
 from . import behavior, debug, memory, suricata_scan
 from .run import Outcome, analyze
 
 MAX_DEPTH = 2
+MAX_FAMILIES = 8
+HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*://)?((?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?(?:/.*)?",
+                  re.I | re.S)  # fmt: skip
 ATTACK_ID = re.compile(r"\[(T\d{4}(?:\.\d{3})?)\]")
 URL = re.compile(r"\bhttps?://([A-Za-z0-9.-]{1,253})(?::\d{1,5})?[^\s\"'<>]{0,1024}")
 IPV4 = re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")
@@ -129,6 +133,64 @@ def extract_configs(data: bytes, digest: str, r: Result, parsers: list[str] | No
             if c.status in ("ok", "partial"):
                 for cnc in c.CNCs:
                     r.iocs += iocs_from_text(cnc, "config", ref)
+
+
+def cnc_iocs(value: str, ref: str) -> list[IOCCandidate]:
+    """設定の接続先は、URLのほか「tcp://名前:番号」や「名前:番号」の形もある。"""
+    found = iocs_from_text(value, "config", ref)
+    if not found and (m := HOST.fullmatch(value.strip())):
+        found = [IOCCandidate(type="domain", value=m.group(1), basis="config", sources=[ref], synthetic=True)]
+    return found
+
+
+def yara_matches(result: dict[str, Any], digest: str, r: Result, prefix: str = "") -> None:
+    for m in result["matches"]:
+        source = "CAPE: " if m["cape"] else ""
+        r.matches.append(RuleMatch(engine="yara", rule=m["rule"], description=prefix + source + m["description"],
+                                   synthetic=m["fixture"],
+                                   evidence_refs=[f"blob:{digest}@{s['offset']}+{s['length']}"
+                                                  for s in m["strings"]]))  # fmt: skip
+
+
+def cape_configs(data: bytes, digest: str, matches: list[dict[str, Any]], r: Result, base: int = 0) -> None:
+    """YARAが示したファミリーのパーサーを、データ全体に使う。パーサーは位置を返さないので、根拠はルールが当たった場所。"""
+    families: dict[str, tuple[str, list[str]]] = {}
+    for m in matches:
+        if m["cape_type"]:
+            name = cape.family(m["cape_type"])
+            refs = families.setdefault(cape.key(name), (name, []))[1]
+            refs += [f"blob:{digest}@{s['offset']}+{s['length']}" for s in m["strings"][:8]]
+    if len(families) > MAX_FAMILIES:
+        r.errors.append(Problem(component="config:cape", kind="limit", message=f"ファミリーは{MAX_FAMILIES}種まで"))
+    known = cape.parsers()
+    for k, (name, refs) in list(families.items())[:MAX_FAMILIES]:
+        refs = refs[:32] or [f"blob:{digest}@{base}+{len(data)}"]
+        common: dict[str, Any] = {"source_sha256": digest, "evidence_refs": refs, "synthetic": True}
+        if k not in known:
+            why = f"{name}のパーサーがない" if known else "CAPE-parsersが導入されていない"
+            r.configs.append(ConfigRecord(parser_id="cape", parser_version="-", status="unsupported",
+                                          reason=why, **common))  # fmt: skip
+            continue
+        common |= {"parser_id": f"cape:{known[k][1]}", "parser_version": cape.version()}
+        r.engines["cape_parsers"] = cape.version()
+        o = analyze("cape", data, k)
+        if o.status != "ok":
+            status: Any = "timeout" if o.status == "timeout" else "error"
+            r.configs.append(ConfigRecord(**common, status=status, reason=o.message[:4096]))
+            r.problem(f"config:cape:{name}", o)
+            continue
+        try:
+            c = ConfigRecord(**common, status=o.result["status"], reason=o.result["reason"], **o.result["fields"])
+        except ValueError as e:
+            c = ConfigRecord(**common, status="error", reason=f"正規化できない: {e}"[:1000])
+        if c.status == "error":
+            r.errors.append(Problem(component=f"config:cape:{name}", kind="error", message=c.reason))
+        if c.status == "ok" and any(_fields(c) == _fields(x) for x in r.configs if x.status == "ok"):
+            c.status, c.reason = "duplicate", "同じ内容を抽出済み"
+        r.configs.append(c)
+        if c.status in ("ok", "partial"):
+            for cnc in c.CNCs:
+                r.iocs += cnc_iocs(cnc, refs[0])
 
 
 def _fields(c: ConfigRecord) -> dict[str, Any]:
@@ -244,11 +306,9 @@ def static_analysis(job_id: str, data: bytes, r: Result, depth: int = 0, parent:
         r.iocs += iocs_from_text(s["value"], "string", f"blob:{digest}@{s['offset']}")
     if "yara" in good:
         r.engines["yara"] = good["yara"]["engine"]
-        for m in good["yara"]["matches"]:
-            r.matches.append(RuleMatch(engine="yara", rule=m["rule"], description=m["description"],
-                                       synthetic=m["fixture"],
-                                       evidence_refs=[f"blob:{digest}@{s['offset']}+{s['length']}"
-                                                      for s in m["strings"]]))  # fmt: skip
+        yara_matches(good["yara"], digest, r)
+        if depth == 0:
+            r.coverage["cape"] = {"yara_files": good["yara"]["cape_rules"], "parsers": len(cape.parsers())}
     if "capa" in good:
         r.engines["capa"] = good["capa"]["engine"]
         for m in good["capa"]["matches"]:
@@ -263,10 +323,11 @@ def static_analysis(job_id: str, data: bytes, r: Result, depth: int = 0, parent:
         r.static["decoded_strings"] = good["floss"]["decoded"]
     if not data.startswith(memory.MAGIC):
         extract_configs(data, digest, r)
+        cape_configs(data, digest, good.get("yara", {}).get("matches", []), r)
     if depth == 0 and data[:4] in PCAP_MAGICS:
         stored_pcap(job_id, data, r)
     if depth == 0 and data.startswith(memory.MAGIC):
-        memory_dump(job_id, data, r, None)
+        memory_dump(job_id, data, r, None, good.get("yara", {}).get("matches", []))
     if "container" in good:
         _container(job_id, good["container"], digest, r, depth)
 
@@ -401,7 +462,9 @@ def screens(job_id: str, x: ExecutionResult, r: Result) -> None:
         r.errors.append(Problem(component="screen", kind="limit", message=o.result["problem"]))
 
 
-def memory_dump(job_id: str, data: bytes, r: Result, x: ExecutionResult | None) -> bool:
+def memory_dump(
+    job_id: str, data: bytes, r: Result, x: ExecutionResult | None, hits: list[dict[str, Any]] | None = None
+) -> bool:
     """一つのプロセスのメモリ。原本は変えず、見つけた設定を、番地付きの派生物として別に残す。"""
     digest = sha256(data)
     o = analyze("memory", data)
@@ -439,11 +502,13 @@ def memory_dump(job_id: str, data: bytes, r: Result, x: ExecutionResult | None) 
         scan = analyze("yara", data)
         if scan.status != "ok":
             r.problem("yara:memory", scan)
-        for m in scan.result["matches"] if scan.status == "ok" else []:
-            r.matches.append(RuleMatch(engine="yara", rule=m["rule"], description="メモリ: " + m["description"],
-                                       synthetic=m["fixture"],
-                                       evidence_refs=[f"blob:{digest}@{s['offset']}+{s['length']}"
-                                                      for s in m["strings"]]))  # fmt: skip
+        else:
+            yara_matches(scan.result, digest, r, "メモリ: ")
+            hits = scan.result["matches"]
+    for p in found["pieces"]:  # パーサーには、ルールが当たった領域だけを渡す
+        start, end = p["offset"], p["offset"] + p["size"]
+        inside = [m | {"strings": [s for s in m["strings"] if start <= s["offset"] < end]} for m in hits or []]
+        cape_configs(data[start:end], digest, [m for m in inside if m["strings"]], r, start)
     method = "stored_dump" if x is None else "process_exit_snapshot"
     r.memory.append({"process_id": found["pid"], "sha256": digest, "complete": found["complete"],
                      "pieces": found["pieces"], "method": method, "synthetic": x is None})  # fmt: skip

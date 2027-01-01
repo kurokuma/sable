@@ -3,6 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export SABLE_HOME=${SABLE_HOME:-$PWD/.sable} PYTHONPATH=$PWD PYTHONDONTWRITEBYTECODE=1
+export SABLE_CAPA_RULES=$SABLE_HOME/rules/capa SABLE_CAPE_RULES=$SABLE_HOME/rules/cape
 export SABLE_GUEST_DIR=$SABLE_HOME/guest PATH=$SABLE_HOME/venv/bin:$PATH
 [ -f "$SABLE_HOME/base/base.json" ] || { echo "基底イメージがない。prepare_windows.sh を先に実行する"; exit 1; }
 mkdir -p results/data; rm -f results/{dynamic,install,performance-case}.json

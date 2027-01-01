@@ -11,7 +11,7 @@ suite() { # 名前 イメージ pytest引数...
 pids=()
 ./dev.sh core sh -c 'ruff check sable tests fixtures packaging && ruff format --check -q sable tests fixtures packaging && mypy --cache-dir /tmp/m && python fixtures/gen_data.py' > results/lint.log 2>&1 & pids+=($!)
 suite core core -n 6 -m "not slow" & pids+=($!)
-suite analysis analysis -n 2 tests/static & pids+=($!)
+suite analysis analysis -n 4 tests/static & pids+=($!)
 suite vm selftest -n 4 tests/isolation & pids+=($!)
 suite network network -n 2 tests/replay/test_p3_network.py & pids+=($!)
 code=0; for p in "${pids[@]}"; do wait "$p" || code=1; done

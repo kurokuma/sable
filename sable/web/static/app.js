@@ -405,9 +405,12 @@ function debug(r) {
 function intel(r) {
   const names = { family_candidate: "系統の候補", CNCs: "接続先", campaign: "キャンペーン", botnet: "ボットネット", version: "版", mutex: "Mutex", user_agent: "User-Agent", build: "ビルド" };
   const basis = { string: "文字列", config: "設定", observed: "実行中に観測", replay: "保存済みパケット" };
+  const missed = r.configs.filter((c) => c.parser_id.startsWith("cape") && ["not_found", "unsupported", "error", "timeout"].includes(c.status));
   return h("div", { className: "stack" }, found(r).map((c) => panel(`設定（${c.parser_id}${c.synthetic ? "、架空のデータ" : ""}）`, facts([
     ...Object.entries(names).map(([k, v]) => [v, Array.isArray(c[k]) ? c[k].join("\n") : c[k]]), ...Object.entries(c.extra).map(([k, v]) => [k, String(v)])]))),
-  !found(r).length && empty("取り出せた設定はありません"), h("h2", {}, "IOCの候補"),
+  !found(r).length && empty("取り出せた設定はありません"),
+  missed.length > 0 && panel("系統は分かったが、設定を取り出せなかったもの", h("ul", { className: "list" }, missed.map((c) => h("li", {}, c.parser_id.replace("cape:", ""), h("small", {}, c.reason))))),
+  h("h2", {}, "IOCの候補"),
   table([["種類", (i) => i.type, "w"], ["値", (i) => mono(i.value)], ["根拠", (i) => basis[i.basis], "w"], ["注記", (i) => i.synthetic ? "合成データ" : "", "w"]], r.ioc_candidates, "候補はありません"),
   r.attack_mapping.length ? h("h2", {}, "ATT&CKの候補") : null,
   r.attack_mapping.length ? table([["技法", (a) => a.technique, "w"], ["ルール", (a) => a.source_rule], ["条件", (a) => a.condition]], r.attack_mapping) : null);

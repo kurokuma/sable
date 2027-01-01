@@ -9,9 +9,10 @@ step "KVMの権限"
 [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo KVM_RW_OK || { echo "KVM_RW_NG: kvmグループを確認する"; exit 1; }
 umask 077; mkdir -p "$SABLE_HOME/runtime" results; rm -f results/{kvm,host,dynamic}.json  # ゲストを作り直すので、以前の動的試験の結果も使わない
 step "ゲストとPython依存（ハッシュ固定）"
-bash packaging/setup.sh "$SABLE_HOME" packaging/requirements-core.lock || exit 1
+bash packaging/setup.sh "$SABLE_HOME" packaging/requirements.lock || exit 1
 venv=$SABLE_HOME/venv
 export PATH=$venv/bin:$PATH PYTHONPATH=$root PYTHONDONTWRITEBYTECODE=1 SABLE_GUEST_DIR=$SABLE_HOME/guest
+export SABLE_CAPA_RULES=$SABLE_HOME/rules/capa SABLE_CAPE_RULES=$SABLE_HOME/rules/cape
 code=0
 step "隔離診断"
 python3 -m sable.cli runner-selftest || code=1

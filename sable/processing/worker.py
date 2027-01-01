@@ -14,6 +14,7 @@ TASKS = {
     "yara": "sable.processing.yara_scan",
     "container": "sable.processing.container",
     "archive": "sable.processing.archive",
+    "cape": "sable.processing.cape_scan",
     "config": "sable.processing.config",
     "replay": "sable.processing.replay",
     "behavior": "sable.processing.behavior",

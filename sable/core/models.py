@@ -189,7 +189,7 @@ class Screenshot(Model):
 class ConfigRecord(Model):
     parser_id: str
     parser_version: str
-    status: Literal["ok", "partial", "unsupported", "error", "timeout", "duplicate"]
+    status: Literal["ok", "partial", "not_found", "unsupported", "error", "timeout", "duplicate"]
     source_sha256: Sha256
     input_range: tuple[int, int] | None = None
     reason: Text = ""

@@ -8,13 +8,13 @@
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf sable-0.1.1-linux-x64.tar.gz
-bash sable-0.1.1/packaging/install.sh install
-bash sable-0.1.1/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
+tar -xzf sable-0.2.0-linux-x64.tar.gz
+bash sable-0.2.0/packaging/install.sh install
+bash sable-0.2.0/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
 sable health
 ```
 
-`install` は、中身のチェックサムの照合、ゲストのビルド、ハッシュを固定したPython依存の取得、検体なしの隔離診断の順に進みます。どれかに失敗すると、使う版は変わりません。初回はDockerイメージとPython依存の取得に通信が要ります。
+`install` は、中身のチェックサムの照合、ゲストのビルド、ハッシュを固定したPython依存（capa、FLOSS、CAPE-parsersを含む）と、固定したコミットの解析ルールの取得、検体なしの隔離診断の順に進みます。どれかに失敗すると、使う版は変わりません。初回はDockerイメージとPython依存の取得に通信が要ります。
 
 自動にしていないのは、Windowsの取得とライセンスへの同意です。`windows` の途中の質問に利用者自身が答えます。
 
@@ -50,4 +50,4 @@ python fixtures/build.py
 python packaging/build.py
 ```
 
-同じソースからは同じバイト列ができます。`sbom.cdx.json` がPython依存、ビルドに使うコンテナイメージ、検体の一覧です。`SABLE_SIGN_KEY` にSSHの秘密鍵を指定すると `SHA256SUMS` に署名します。署名に使う鍵と公開鍵の配り方はまだ決めていません。Windows、PocketNT、ゲストのカーネルは含みません。
+同じソースからは同じバイト列ができます。`sbom.cdx.json` がPython依存、ビルドに使うコンテナイメージ、検体の一覧です。`SABLE_SIGN_KEY` にSSHの秘密鍵を指定すると `SHA256SUMS` に署名します。署名に使う鍵と公開鍵の配り方はまだ決めていません。Windows、PocketNT、ゲストのカーネル、capaとCAPEのルールは含みません。

@@ -25,7 +25,7 @@ VMで実行できるのは、リポジトリで再現ビルドした無害なfix
 ```bash
 python fixtures/build.py
 docker build --target core     -f packaging/dev/Dockerfile -t sable-core .
-docker build --target analysis -f packaging/dev/Dockerfile -t sable-analysis .
+docker build --target analysis --build-arg LOCK=requirements.lock -f packaging/engines.Dockerfile -t sable-analysis .
 docker build --target network  -f packaging/dev/Dockerfile -t sable-network .
 docker build --target selftest -f runners/linux/guest/Dockerfile -t sable-selftest .
 bash dev-test.sh
@@ -35,7 +35,7 @@ python tests/gate.py P1
 ## リポジトリから使う（Linux）
 
 ```bash
-pip install '.[web,capa,floss]'
+pip install '.[web,capa,floss,cape]'
 python fixtures/build.py
 sable health
 sable submit F01 --variant x64
@@ -48,7 +48,7 @@ sable report JOB_ID --format stix --output report.stix.json
 sable serve
 ```
 
-capaを使うには、固定したcapa-rulesの場所を `SABLE_CAPA_RULES` で渡します。リポジトリ外から実行するときは `SABLE_FIXTURES` も指定します。動的解析の準備は [docs/linux-runner.md](docs/linux-runner.md) を見てください。
+capaのルールとCAPEのYARAルールは、場所を `SABLE_CAPA_RULES` と `SABLE_CAPE_RULES` で渡します（配布用アーカイブから導入した場合は設定済み）。ファミリーの判定と設定の抽出については [docs/config-extraction.md](docs/config-extraction.md) を見てください。リポジトリ外から実行するときは `SABLE_FIXTURES` も指定します。動的解析の準備は [docs/linux-runner.md](docs/linux-runner.md) を見てください。
 
 ## ライセンス
 

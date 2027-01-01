@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TREES = ["sable", "fixtures", "runners", "runtime", "licenses", "docs"]
 FILES = [".dockerignore", "LICENSE", "README.md", "pyproject.toml", "packaging/build.py", "packaging/install.sh",
-         "packaging/setup.sh", "packaging/requirements-runtime.lock"]  # fmt: skip
+         "packaging/setup.sh", "packaging/engines.Dockerfile", "packaging/requirements-runtime.lock"]  # fmt: skip
 SKIP = {"__pycache__", ".mypy_cache", ".ruff_cache"}
 EPOCH = 1767225600
 
