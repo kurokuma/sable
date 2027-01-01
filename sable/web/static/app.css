@@ -6,6 +6,8 @@
   --good: light-dark(#1b7040, #6fcf97); --warn: light-dark(#8a5a00, #e6b455); --bad: light-dark(#b3261e, #f28b82);
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, monospace;
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.65 system-ui, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif; }
@@ -28,6 +30,10 @@ nav a[aria-current] { background: var(--raised); color: var(--ink); font-weight:
 #lights { display: flex; gap: 1rem; color: var(--dim); font-size: .85rem; white-space: nowrap; }
 .light::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .4rem; border-radius: 50%; background: var(--good); }
 .light.off::before { background: var(--bad); }
+#theme { display: flex; align-items: center; gap: .5rem; padding: .35rem 0; border: 0; background: none; color: var(--dim); font: inherit; font-size: .85rem; white-space: nowrap; cursor: pointer; }
+#theme:hover { color: var(--ink); }
+#theme::before { content: ""; width: 2rem; height: 1.15rem; border-radius: 1rem; border: 1px solid var(--dim); background: radial-gradient(circle at .5rem 50%, var(--dim) .32rem, transparent .36rem) var(--raised); }
+#theme[aria-checked="true"]::before { border-color: var(--accent); background: radial-gradient(circle at calc(100% - .5rem) 50%, var(--on-accent) .32rem, transparent .36rem) var(--accent); }
 
 main { max-width: 80rem; margin: 0 auto; padding: 1.75rem 1.5rem 4rem; }
 #message { max-width: 77rem; margin: 1rem auto 0; padding: .65rem 1rem; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); background: var(--panel); }

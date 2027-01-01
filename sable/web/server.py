@@ -115,6 +115,10 @@ def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
     def script() -> Response:
         return Response((STATIC / "app.js").read_bytes(), media_type="text/javascript; charset=utf-8")
 
+    @api.get("/theme.js")
+    def theme() -> Response:
+        return Response((STATIC / "theme.js").read_bytes(), media_type="text/javascript; charset=utf-8")
+
     @api.get("/app.css")
     def style() -> Response:
         return Response((STATIC / "app.css").read_bytes(), media_type="text/css; charset=utf-8")

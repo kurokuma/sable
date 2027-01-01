@@ -1,3 +1,4 @@
+import re
 import time
 
 import pytest
@@ -56,3 +57,10 @@ def test_page_is_served_with_policy(client):
     r = client.get("/")
     assert r.status_code == 200 and "script-src 'self'" in r.headers["content-security-policy"]
     assert "secret" not in r.text
+
+
+def test_every_script_and_style_of_the_page_is_served(client):
+    page = client.get("/").text
+    files = re.findall(r'(?:src|href)="(/[^"]+)"', page)
+    assert files == ["/theme.js", "/app.css", "/app.js"] and 'id="theme"' in page
+    assert all(client.get(f).status_code == 200 for f in files)
