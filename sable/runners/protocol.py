@@ -60,6 +60,11 @@ DISK_MAGIC = b"SABLEFX1"
 FLAG_MOCK_NETWORK = 1
 FLAG_SIMULATED_NETWORK = 2
 FLAG_LIBRARY, FLAG_WIN32, ORDINAL_SHIFT = 4, 8, 16
+# スクリプトを渡すWindows付属のプログラム。番号はこの並びの位置に1を足したもの。init.c の HOSTS と一致させる。
+HOSTS = ("cmd.exe", "cscript.exe", "powershell.exe")
+HOST_SHIFT = 4
+FLAG_ARGUMENTS = 128
+MAX_ARGUMENTS, MAX_WORDS = 4096, 24
 # 観測できる公開関数。ゲストへは名前や番地ではなく、この並びの番号だけを渡す。init.c の POINTS と一致させる。
 POINTS = ("sable_point_begin", "sable_point_value", "sable_point_end")
 POINT_SHIFT = 8
@@ -78,8 +83,25 @@ def library_flags(arch: str, ordinal: int) -> int:
     return FLAG_LIBRARY | (FLAG_WIN32 if arch == "x86" else 0) | ordinal << ORDINAL_SHIFT
 
 
-def fixture_disk(files: list[tuple[str, bytes]], seconds: int, mode: int = MODE_RUN, flags: int = 0) -> bytes:
-    """先頭のファイルを実行対象とする。"""
+def script_flags(host: str) -> int:
+    """登録外のプログラムは ValueError。"""
+    return HOSTS.index(host) + 1 << HOST_SHIFT
+
+
+def pack_arguments(words: list[str]) -> bytes:
+    """引数の並び。語ごとに0で終える。"""
+    data = b"".join(w.encode() + b"\0" for w in words)
+    if len(words) > MAX_WORDS or len(data) > MAX_ARGUMENTS or data.count(b"\0") != len(words):
+        raise ValueError("引数が長すぎるか、使えない文字を含む")
+    return data
+
+
+def fixture_disk(
+    files: list[tuple[str, bytes]], seconds: int, mode: int = MODE_RUN, flags: int = 0, words: list[str] | None = None
+) -> bytes:
+    """先頭のファイルを実行対象とする。引数は、最後の項目としてゲストのinitにだけ渡る。"""
+    if words:
+        files, flags = [*files, ("arguments", pack_arguments(words))], flags | FLAG_ARGUMENTS
     if len(files) > 4:
         raise ValueError("ファイル数の上限")
     head = bytearray(DISK.pack(DISK_MAGIC, mode, flags, seconds, len(files)))

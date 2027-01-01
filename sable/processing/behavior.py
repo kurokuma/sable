@@ -98,6 +98,9 @@ def _event(row: dict[str, Any], start: int, size: int) -> dict[str, Any]:
         p["directory"] = True
     if int(row.get("options", 0)) & 0x1000:
         p["delete_on_close"] = True
+        # 削除の権限だけで開くのは、消すため（cmdのdelなど）
+        if operation == "open" and int(row.get("access", 0)) & ~0x110080 == 0:
+            operation = "delete"
     if row.get("data"):
         raw = bytes.fromhex(row["data"])
         p["data_hex"] = raw.hex()

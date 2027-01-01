@@ -112,11 +112,20 @@ function arrived(jobs) {
 function offerRun(form) {
   const on = policy.execute_samples;
   const box = h("input", { type: "checkbox", disabled: !on });
-  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版とx86版のEXEとDLLです。外部へは通信せず、VMの中の模擬の相手が答えます。" :
+  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版とx86版のEXEとDLL、スクリプト（bat、cmd、js、jse、vbs、vbe、wsf、ps1）です。外部へは通信せず、VMの中の模擬の相手が答えます。" :
     "静的解析だけを行います。投入した検体の実行は、この機器では承認されていません（sable execution allow）。");
-  $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), note);
+  const more = h("div", { className: "row", hidden: true },
+    h("label", { className: "field grow" }, "引数", h("input", { name: "arguments", maxLength: 2048, autocomplete: "off", spellcheck: false, placeholder: '必要な場合だけ。例: /silent "C:\\my folder"' })),
+    h("label", { className: "field" }, "DLLで呼ぶ関数", h("input", { name: "entry", maxLength: 512, autocomplete: "off", spellcheck: false, placeholder: "自動。名前か #番号" })),
+    h("label", { className: "field" }, "実行時間の上限", h("select", { name: "seconds" }, [60, 30, 15].map((n) => h("option", { value: n }, `${n}秒`)))));
+  box.onchange = () => { more.hidden = !box.checked; };
+  $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), more, note);
 }
 const running = (form) => $(form).querySelector(".run input").checked;
+const options = (form) => {
+  const of = (name) => $(form).querySelector(`.run [name=${name}]`).value.trim();
+  return { arguments: of("arguments"), entry: of("entry"), seconds: Number(of("seconds")) };
+};
 const submitting = (form, work) => {
   $(form).onsubmit = async (e) => {
     e.preventDefault();
@@ -132,7 +141,7 @@ submitting("way-file", async () => {
   while (files.length) {
     const headers = { "X-SABLE-Name": encodeURIComponent(files[0].name) };
     if ($("zip-password").value) headers["X-SABLE-Password"] = encodeURIComponent($("zip-password").value);
-    if (running("way-file")) headers["X-SABLE-Execute"] = "1";
+    if (running("way-file")) Object.assign(headers, { "X-SABLE-Execute": "1", "X-SABLE-Options": encodeURIComponent(JSON.stringify(options("way-file"))) });
     try {
       done.push(...await (await request("/uploads", { method: "POST", headers, body: files[0] })).json());
     } catch (e) {
@@ -145,7 +154,7 @@ submitting("way-file", async () => {
   arrived(done);
 });
 submitting("way-url", async () => {
-  arrived(await post("/urls", { url: $("url").value, password: $("url-password").value, execute: running("way-url") }));
+  arrived(await post("/urls", { url: $("url").value, password: $("url-password").value, execute: running("way-url"), ...(running("way-url") && { options: options("way-url") }) }));
   $("url").value = $("url-password").value = "";
 });
 submitting("way-fixture", async () => {
@@ -266,7 +275,7 @@ function overview(r) {
     r.attack_mapping.length ? panel("ATT&CKの候補", attackMap(r.attack_mapping, (rule) => explore({ rule, changes: false }), ix.rules)) : null,
     r.screenshots.length ? panel("最後の画面", lastShot(r)) : null,
     panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["投入元", SOURCES[r.job.source]],
-      ["取得元", r.sample.origin], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
+      ["取得元", r.sample.origin], ["スクリプトの起動", x?.script && `${x.script.host}に渡した`], ["引数", x?.requested?.arguments], ["実行時間の上限", x?.requested && `${x.requested.seconds}秒`], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
       ["記録の突合せ", check && { consistent: "食い違いなし", incomplete: "記録が途中までなので、一部だけ確認", inconsistent: `食い違いあり\n${check.findings.join("\n")}` }[check.status]],
@@ -503,12 +512,12 @@ function network(r) {
   const asked = r.network.flatMap((f) => [
     ...f.dns.filter((m) => m.response || !f.dns.some((x) => x.response)).flatMap((m) => m.questions.map((q) =>
       ["DNS", q.name, q.type, m.answers.map((a) => a.value).join("、")])),
-    ...f.http.map((x) => ["HTTP", x.host, `${x.method} ${x.uri}`, x.status ?? "応答なし"]),
+    ...f.http.map((x) => [f.tls ? "HTTPS（復号）" : "HTTP", x.host, `${x.method} ${x.uri}`, x.status ?? "応答なし"]),
     ...(f.tls ? [["TLS", f.tls.server_name, "", ""]] : [])]);
   const peer = r.coverage.network_peer;
   const place_ = h("div", {}), flows = (word) => place_.replaceChildren(finder([["種別", (f) => f.protocol.toUpperCase(), "w"],
-    ["宛先", (f) => `${f.destination}:${f.destination_port}${f.relay ? "（実行部品の中継）" : ""}`], ["送信", (f) => [f.sent_text ?? f.sent_hex, h("small", {}, size(f.sent_bytes))]],
-    ["受信", (f) => [f.received_text ?? f.received_hex, h("small", {}, size(f.received_bytes))]], ["PID（推定）", (f) => f.related_process_id, "n"]],
+    ["宛先", (f) => `${f.destination}:${f.destination_port}${f.relay ? "（実行部品の中継）" : ""}`], ["送信", (f) => [(f.decrypted ?? f).sent_text ?? (f.decrypted ?? f).sent_hex, f.decrypted && h("small", {}, "復号した内容 "), h("small", {}, size(f.sent_bytes))]],
+    ["受信", (f) => [(f.decrypted ?? f).received_text ?? (f.decrypted ?? f).received_hex, f.decrypted && h("small", {}, "復号した内容 "), h("small", {}, size(f.received_bytes))]], ["PID（推定）", (f) => f.related_process_id, "n"]],
   r.network, [["種別", (f) => f.protocol.toUpperCase()], ["宛先", (f) => `${f.destination}:${f.destination_port}`]], "通信の記録はありません", word));
   flows("");
   const map = networkMap(r, ix, (where) => flows(`"${where.slice(0, where.lastIndexOf(":"))}"`));
@@ -746,7 +755,7 @@ guard(async () => {
   policy = health.policy;
   const light = (name, on) => h("span", { className: "light" + (on ? "" : " off") }, `${name}${on ? "" : " 停止中"}`);
   $("lights").replaceChildren(light("静的解析", health.static_analysis), light("VM実行", health.dynamic_analysis));
-  $("drop-note").textContent = `1件${size(policy.max_upload_bytes)}まで。EXE、DLL、ZIP、PCAPなど`;
+  $("drop-note").textContent = `1件${size(policy.max_upload_bytes)}まで。EXE、DLL、スクリプト、ZIP、PCAPなど`;
   $("url-note").textContent = policy.url_fetch ? "このサーバーが直接取得するので、接続元のIPアドレスが相手に伝わります。内部のアドレスには接続しません。" :
     "URLからの取得は無効です。sable serve --allow-url で起動すると使えます。";
   $("send-url").disabled = !policy.url_fetch;

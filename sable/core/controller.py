@@ -13,7 +13,16 @@ from ..backends import Backend
 from ..processing import archive, pipeline
 from ..processing.run import analyze, worker_available
 from .fetch import FetchError, fetch
-from .fixtures import MAX_UPLOAD_BYTES, UPLOAD, Allowlist, FixtureError, Resolved, Uploaded, why_not_runnable
+from .fixtures import (
+    MAX_UPLOAD_BYTES,
+    UPLOAD,
+    Allowlist,
+    FixtureError,
+    Resolved,
+    RunOptions,
+    Uploaded,
+    why_not_runnable,
+)
 from .models import (
     TERMINAL,
     Artifact,
@@ -109,6 +118,7 @@ class Controller:
         source: Literal["upload", "url"] = "upload",
         origin: str = "",
         execute: bool = False,
+        options: RunOptions | None = None,
     ) -> list[Job]:
         """利用者の検体を解析に回す。暗号化ZIPは中のファイルごとに一件とする。
 
@@ -120,7 +130,7 @@ class Controller:
                 raise Rejected(NOT_PERMITTED)
             samples = self._unpack(name, data, password, source, origin)
             if execute:
-                samples = self._runnable(samples)
+                samples = self._runnable(samples, options or RunOptions())
         except Rejected as e:
             self.store.audit("submission_rejected", name=name[:512], source=source, reason=str(e))
             raise
@@ -130,19 +140,22 @@ class Controller:
                       profile=Profile.standard if s.execute else Profile.static)  # fmt: skip
             self.store.add_job(job, s.size)
             self.store.audit("accepted", job.job_id, sha256=s.sha256, profile=job.profile, name=s.name,
-                             source=s.source, origin=s.origin)  # fmt: skip
+                             source=s.source, origin=s.origin,
+                             run=s.run.model_dump() if s.execute else None)  # fmt: skip
             jobs.append(self._start(job, s))
         return jobs
 
     @staticmethod
-    def _runnable(samples: list[Uploaded]) -> list[Uploaded]:
+    def _runnable(samples: list[Uploaded], run: RunOptions) -> list[Uploaded]:
         """実行できるものだけに印を付ける。ZIPの中の残りは静的解析に回す。"""
-        why = [why_not_runnable(s.read()) for s in samples]
+        why = [why_not_runnable(s.read(), s.name) for s in samples]
         if all(why):
             raise Rejected(f"VMで実行できない: {why[0]}")
-        return [
-            Uploaded(s.name, s.read(), s.source, s.origin, execute=not w) for s, w in zip(samples, why, strict=True)
-        ]
+        out = [Uploaded(s.name, s.read(), s.source, s.origin, None if w else run)
+               for s, w in zip(samples, why, strict=True)]  # fmt: skip
+        if run.entry and not any(s.library for s in out):
+            raise Rejected("呼ぶ関数を指定できるのはDLLだけ")
+        return out
 
     def _unpack(
         self, name: str, data: bytes, password: str, source: Literal["upload", "url"], origin: str
@@ -165,7 +178,9 @@ class Controller:
                 return [s for s in inner if s.size]
         return [Uploaded(name, data, source, origin)]
 
-    def submit_url(self, url: str, password: str = "", execute: bool = False) -> list[Job]:
+    def submit_url(
+        self, url: str, password: str = "", execute: bool = False, options: RunOptions | None = None
+    ) -> list[Job]:
         if not self.allow_url:
             raise Rejected("URLからの取得は無効。sable serve --allow-url で起動すると使える")
         if execute and not self.store.execution_permitted():  # 実行できないと分かっているなら、取りに行かない
@@ -176,7 +191,7 @@ class Controller:
             self.store.audit("fetch_rejected", url=url[:4096], reason=str(e))
             raise Rejected(str(e)) from None
         self.store.audit("fetched", url=url[:4096], final=final[:4096], size=len(data))
-        return self.submit_bytes(name, data, password, "url", final, execute)
+        return self.submit_bytes(name, data, password, "url", final, execute, options)
 
     def wait(self, job_id: str, timeout: float | None = None) -> Job:
         if future := self._futures.get(job_id):
@@ -283,8 +298,12 @@ class Controller:
     def _choose_entry(self, job: Job, sample: Resolved | Uploaded) -> Resolved | Uploaded:
         """DLLのどの関数を呼ぶか。なければ1番とし、読み込まれた時の処理だけを見る。"""
         o = analyze("pe", sample.read())
-        entry = o.status == "ok" and o.result["pe"]["library_entry"]
-        self.store.audit("library_entry", job.job_id, entry=entry or None)
+        entries = o.result["pe"]["library_entries"] if o.status == "ok" else []
+        wanted = sample.run.entry if isinstance(sample, Uploaded) else ""
+        entry = next((e for e in entries if not wanted or wanted in (e["name"], f"#{e['ordinal']}")), None)
+        if wanted and not entry:
+            raise _Stop(JobState.rejected, f"DLLに、呼べる関数 {wanted[:100]} がない")
+        self.store.audit("library_entry", job.job_id, entry=entry)
         ordinal = entry["ordinal"] if entry else 1
         if isinstance(sample, Resolved):
             return sample.model_copy(update={"ordinal": ordinal})
@@ -305,7 +324,7 @@ class Controller:
                 reasons.append(NOT_PERMITTED)
             if not sample.execute:
                 reasons.append("この検体の実行は頼まれていない")
-            if why := why_not_runnable(sample.read()):
+            if why := why_not_runnable(sample.read(), sample.name):
                 reasons.append(why)
         else:
             try:
@@ -367,10 +386,16 @@ class Controller:
         if execution:
             self._add_execution(report, jid, execution)
             if sample.library:
-                entry = (found.static.get("pe") or {}).get("library_entry")
+                entries = (found.static.get("pe") or {}).get("library_entries") or []
+                entry = next((e for e in entries if e["ordinal"] == sample.ordinal), None)
                 assert report.execution is not None
                 report.execution["library"] = {"host": "rundll32.exe", "export": entry and entry["name"],
                                                "ordinal": sample.ordinal}  # fmt: skip
+            if isinstance(sample, Uploaded):
+                assert report.execution is not None
+                report.execution["requested"] = sample.run.model_dump()
+                if sample.script_host:
+                    report.execution["script"] = {"host": sample.script_host}
         else:
             report.coverage["execution"] = "not_executed"
         refs = {r for m in report.matches for r in m.evidence_refs}

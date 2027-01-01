@@ -2,8 +2,8 @@
 #   docker build -f runners/linux/guest/Dockerfile --target out -o build/guest .
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      linux-image-cloud-amd64 gcc libc6-dev zlib1g-dev cpio e2fsprogs kmod xz-utils zstd squashfs-tools
-COPY runners/linux/guest/init.c /src/init.c
+      linux-image-cloud-amd64 gcc libc6-dev zlib1g-dev libssl-dev libzstd-dev cpio e2fsprogs kmod xz-utils zstd squashfs-tools
+COPY runners/linux/guest/init.c runners/linux/guest/tls.c runners/linux/guest/tls.h /src/
 COPY runners/linux/guest/pack.sh /src/pack.sh
 RUN sh /src/pack.sh
 # 自己診断専用の代役。Windowsもpocketntも含まない。

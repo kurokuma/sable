@@ -208,6 +208,12 @@ def simulated_address(value: str) -> bool:
     return any(ip_address(value) in n for n in SIMULATED)
 
 
+def system_only(flows: list[dict[str, Any]]) -> set[str]:
+    """検体と関係なく動き出したWindowsのサービスだけが接続した番地。模擬の名前解決は、名前ごとに別の番地を返す。"""
+    used = {f["destination"] for f in flows if f["protocol"] == "tcp" and not f.get("background")}
+    return {f["destination"] for f in flows if f.get("background")} - used
+
+
 def network_iocs(flows: list[dict[str, Any]], basis: Any, simulated: bool = False) -> list[IOCCandidate]:
     out = []
 
@@ -215,11 +221,19 @@ def network_iocs(flows: list[dict[str, Any]], basis: Any, simulated: bool = Fals
         if value and not (simulated and kind == "ipv4" and simulated_address(str(value))):
             out.append(IOCCandidate(type=kind, value=str(value)[:4096], basis=basis, sources=[ref], synthetic=True))
 
+    addresses = system_only(flows)
+    answers = [(q["name"].lower(), a["value"]) for f in flows for m in f["dns"] for a in m["answers"]
+               for q in m["questions"]]  # fmt: skip
+    others = {n for n, a in answers if a in addresses} - {n for n, a in answers if a not in addresses}
     for f in flows:
+        if f.get("background"):
+            continue
         ref = f["evidence_ref"]
         if ":" not in f["destination"]:
             add("ipv4", f["destination"], ref)
         for m in f["dns"]:
+            if m["questions"] and {q["name"].lower() for q in m["questions"]} <= others:
+                continue
             for q in m["questions"]:
                 add("domain", q["name"], m["evidence_ref"])
             for answer in m["answers"]:
@@ -227,7 +241,7 @@ def network_iocs(flows: list[dict[str, Any]], basis: Any, simulated: bool = Fals
         for h in f["http"]:
             add("user_agent", h["user_agent"], ref)
             if h["host"]:
-                add("url", f"http://{h['host']}{h['uri']}", ref)
+                add("url", f"http{'s' if f['tls'] else ''}://{h['host']}{h['uri']}", ref)
                 host = h["host"].rsplit(":", 1)[0]
                 add("domain", None if IPV4.fullmatch(host) else host, ref)
         add("domain", f["tls"] and f["tls"]["server_name"], ref)
@@ -683,6 +697,15 @@ def observe(job_id: str, x: ExecutionResult, r: Result, network: Network = "none
             complete = False
             r.errors.append(Problem(component="behavior", kind="error", message=f"不正なイベント: {e}"[:1000]))
     inner = [id(f) for f in integrity.relayed(net["flows"])]
+    opened = integrity.decrypted(net["flows"], calls["events"])
+    for n, plain_flow in opened.items():
+        start, length = plain_flow["at"]
+        net["flows"][n] |= {"http": plain_flow["http"], "decrypted": {
+            "evidence_ref": f"blob:{pcap}@{start}+{length}",
+            **{k: plain_flow[k] for k in ("sent_bytes", "sent_hex", "sent_text", "received_bytes", "received_hex",
+                                          "received_text")}}}  # fmt: skip
+    hidden = {id(f) for f in opened.values()}
+    net["flows"] = [f for f in net["flows"] if id(f) not in hidden]
     connects = [e for e in found if e.category == "network" and e.parameters.get("operation") == "connect"]
     flows = []
     for f in net["flows"]:
@@ -706,6 +729,7 @@ def observe(job_id: str, x: ExecutionResult, r: Result, network: Network = "none
         by = max(near, key=lambda c: c.monotonic_ns or 0, default=None)
         flows.append(f | {"event_id": event.event_id, "related_event_id": by and by.event_id,
                           "related_process_id": by and by.subject.process_id,
+                          "background": bool(by and by.parameters.get("background")),
                           "relation_basis": by and Basis.inferred.value})  # fmt: skip
     found.sort(key=lambda e: e.monotonic_ns or 0)
     r.events += found

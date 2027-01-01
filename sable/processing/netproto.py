@@ -91,7 +91,7 @@ def _messages(stream: bytes, first: re.Pattern[bytes]) -> list[tuple[re.Match[by
 
 def http(sent: bytes, received: bytes) -> list[dict[str, Any]]:
     """要求と応答を順番で対応づける。"""
-    answers = _messages(received, RESPONSE)
+    answers = [m for m in _messages(received, RESPONSE) if m[0][1] != b"100"]  # 本文を促すだけの応答は数えない
     out = []
     for n, (line, headers, size) in enumerate(_messages(sent, REQUEST)):
         row: dict[str, Any] = {

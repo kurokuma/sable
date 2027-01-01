@@ -13,7 +13,7 @@ from typing import Any
 from . import __version__, app
 from .compatibility.cape.report import convert
 from .core.controller import Rejected
-from .core.fixtures import MAX_UPLOAD_BYTES
+from .core.fixtures import MAX_UPLOAD_BYTES, RunOptions
 from .core.models import JobState, Profile, utcnow
 from .core.store import ReadOnlyStore, StoreError, restore
 from .integrations import llm, push
@@ -52,6 +52,9 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("path", type=Path)
     a.add_argument("--encrypted", action="store_true", help="暗号化ZIP。パスワードは端末で尋ねる")
     a.add_argument("--execute", action="store_true", help="VMで実行する。この機器での承認（sable execution）も必要")
+    a.add_argument("--arguments", default="", help="実行時の引数。空白を含む語は二重引用符で囲む")
+    a.add_argument("--entry", default="", help="DLLで呼ぶ関数の名前か #番号。省くと自動で選ぶ")
+    a.add_argument("--seconds", type=int, default=60, help="実行時間の上限（5〜60秒）")
     a = s.add_parser("execution", help="投入した検体を、この機器のVMで実行してよいか")
     a.add_argument("action", choices=["status", "allow", "deny"])
     a.add_argument("--note", default="", help="allow で必須。確認した内容（監査ログに残る）")
@@ -140,7 +143,9 @@ def run(a: argparse.Namespace) -> int:
             with a.path.open("rb") as f:
                 data = f.read(MAX_UPLOAD_BYTES + 1)
             password = getpass.getpass("ZIPのパスワード: ") if a.encrypted else ""
-            done = [c.wait(j.job_id) for j in c.submit_bytes(a.path.name, data, password, execute=a.execute)]
+            options = RunOptions(arguments=a.arguments, entry=a.entry, seconds=a.seconds)
+            jobs = c.submit_bytes(a.path.name, data, password, execute=a.execute, options=options)
+            done = [c.wait(j.job_id) for j in jobs]
             show([j.model_dump() for j in done])
             return 0 if all(j.state is JobState.complete for j in done) else 1
         elif a.command == "execution":

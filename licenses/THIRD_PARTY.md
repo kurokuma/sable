@@ -14,6 +14,7 @@ SABLE本体はGPL-3.0-onlyです（全文は [LICENSE](../LICENSE)）。PocketNT
 | pyzipper / pycryptodomex | 0.4.0 / 3.24.2 | MIT / BSD-2-ClauseとPublic Domain | 暗号化ZIPの展開 |
 | stix2 | 3.0.2 | BSD-3-Clause | 試験だけで使う。配布物には含まない |
 | zlib | Debian trixie | Zlib | ゲストのinitに静的リンクされる |
+| OpenSSL / Zstandard | Debian trixie | Apache-2.0 / BSD-3-Clause | ゲストのinitに静的リンクされ、模擬の相手のTLSに使う |
 | LLVM libc++ / glibc | Debian trixie | Apache-2.0 WITH LLVM-exception / LGPL-2.1 | `sable-runtime` に静的リンクされる |
 | llvm-mingw | イメージのダイジェストで固定 | Apache-2.0 WITH LLVM-exception ほか | fixtureのビルドのみ |
 | Linux / e2fsprogs / glibc | Debian trixie | GPL-2.0 / LGPL-2.1 | ゲストに含まれる。配布時はソース提供の義務がある |

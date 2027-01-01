@@ -2,7 +2,7 @@
 
 CAPE v2の考え方を取り入れた、軽量なWindows PE解析基盤です。Windows仮想マシンの代わりに、使い捨てmicroVMの中で [PocketNT](https://github.com/everettjf/PocketNT) を動かす設計です。VM内の実行部品 `sable-runtime` は、PocketNT 0.6.1に観測機能を加えた派生物（GPL-3.0）です。PocketNTの公認製品ではありません。
 
-利用者が投入したファイルは、既定では静的解析だけを行います。x64版とx86版のEXEとDLLをVMで実行するには、機器の承認と投入ごとの指定が要ります。本物のマルウェアで試したことはありません。隔離の設計と残っている危険は [docs/isolation.md](docs/isolation.md)、進み具合と未検証の項目は [docs/status.md](docs/status.md) にあります。
+利用者が投入したファイルは、既定では静的解析だけを行います。x64版とx86版のEXEとDLL、スクリプト（bat、js、vbs、ps1など）をVMで実行するには、機器の承認と投入ごとの指定が要ります。本物のマルウェアで試したことはありません。隔離の設計と残っている危険は [docs/isolation.md](docs/isolation.md)、進み具合と未検証の項目は [docs/status.md](docs/status.md) にあります。
 
 ## 対応環境
 
@@ -12,7 +12,7 @@ CAPE v2の考え方を取り入れた、軽量なWindows PE解析基盤です。
 | macOS ARM64、Linux ARM64 | 未対応。ランナーがない |
 | WSL2、コンテナの中 | 対象外。導入を拒否する |
 
-実行できる検体はx64版とx86版のPEだけです。実際のマルウェアでの検証はしていません。
+実行できる検体はx64版とx86版のPEと、スクリプトだけです。実際のマルウェアでの検証はしていません。
 
 ## 導入（Linux x86_64）
 

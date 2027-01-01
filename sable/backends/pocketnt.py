@@ -107,8 +107,13 @@ class PocketNT:
         flags |= protocol.point_flags(points)
         if sample.library:
             flags |= protocol.library_flags(sample.variant, sample.ordinal)
+        words: list[str] = []
+        if isinstance(sample, Uploaded):
+            words = sample.run.words
+            if sample.script_host:
+                flags |= protocol.script_flags(sample.script_host)
         fixture, scratch = job / "fixture.img", job / "scratch.img"
-        fixture.write_bytes(protocol.fixture_disk(files, limits.wall_timeout_seconds, flags=flags))
+        fixture.write_bytes(protocol.fixture_disk(files, limits.wall_timeout_seconds, flags=flags, words=words))
         with scratch.open("wb") as f:
             f.truncate(limits.scratch_mib << 20)
         return VMSpec(

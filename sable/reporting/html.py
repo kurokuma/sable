@@ -58,6 +58,12 @@ def clean(value: Any) -> str:
     return html.escape(shown, quote=True)
 
 
+def contents(flow: dict[str, Any]) -> tuple[str, str]:
+    """送った内容と受け取った内容。復号できたTLSでは、復号した内容。"""
+    f = flow.get("decrypted") or flow
+    return f["sent_text"] or f["sent_hex"], f["received_text"] or f["received_hex"]
+
+
 def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) -> str:
     """images は画面のPNG（sha256ごと）。SABLEが作り直した画像だけを渡す。"""
     w = WORDS[lang]
@@ -121,13 +127,14 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
               [[i.type, i.value, i.basis, i.synthetic, ", ".join(i.sources)] for i in r.ioc_candidates]),
         table("network", ["protocol", "source", "destination", "packets", "sent", "received", "process", "basis"],
               [[f["protocol"], f"{f['source']}:{f['source_port']}", f"{f['destination']}:{f['destination_port']}",
-                f["packets"], f["sent_text"] or f["sent_hex"], f["received_text"] or f["received_hex"],
+                f["packets"], *contents(f),
                 f["related_process_id"], f["relation_basis"]] for f in r.network]),
         table("requests", ["protocol", "host", "request", "result", "evidence"],
               [["dns", q["name"], q["type"], ", ".join(a["value"] for a in m["answers"]), m["evidence_ref"]]
                for f in r.network for m in f["dns"] if m["response"] or not any(x["response"] for x in f["dns"])
                for q in m["questions"]]
-              + [["http", h["host"], f"{h['method']} {h['uri']}", h.get("status"), f["evidence_ref"]]
+              + [["https (decrypted)" if f["tls"] else "http", h["host"],
+                   f"{h['method']} {h['uri']}", h.get("status"), f["evidence_ref"]]
                  for f in r.network for h in f["http"]]
               + [["tls", f["tls"]["server_name"], "", "", f["evidence_ref"]] for f in r.network if f["tls"]]),
         *([table("debug", ["order", "point", "address", "arguments", "data", "rules", "synthetic", "evidence"],

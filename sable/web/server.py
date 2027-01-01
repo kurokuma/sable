@@ -13,12 +13,12 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from ..app import data_dir
 from ..compatibility.cape.report import convert
 from ..core.controller import Controller, Rejected
-from ..core.fixtures import MAX_UPLOAD_BYTES
+from ..core.fixtures import MAX_UPLOAD_BYTES, RunOptions
 from ..core.models import Model, Profile
 from ..core.store import StoreError
 from ..integrations import llm
@@ -66,6 +66,7 @@ class UrlSubmission(Model):
     url: Annotated[str, Field(max_length=4096)]
     password: Annotated[str, Field(max_length=1024)] = ""
     execute: bool = False
+    options: RunOptions = RunOptions()
 
 
 def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
@@ -169,14 +170,20 @@ def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
         password = unquote(request.headers.get("x-sable-password", ""))
         execute = request.headers.get("x-sable-execute") == "1"
         try:
-            return await run_in_threadpool(c.submit_bytes, name, bytes(body), password, execute=execute)
+            options = RunOptions.model_validate_json(unquote(request.headers.get("x-sable-options", "")) or "{}")
+        except ValidationError as e:
+            raise HTTPException(422, f"実行の指定が不正: {e.errors()[0]['msg']}") from None
+        try:
+            return await run_in_threadpool(
+                c.submit_bytes, name, bytes(body), password, execute=execute, options=options
+            )
         except Rejected as e:
             raise HTTPException(422, str(e)) from None
 
     @api.post("/api/v1/urls", status_code=202, dependencies=private)
     def submit_url(body: UrlSubmission) -> Any:
         try:
-            return c.submit_url(body.url.strip(), body.password, body.execute)
+            return c.submit_url(body.url.strip(), body.password, body.execute, body.options)
         except Rejected as e:
             raise HTTPException(422, str(e)) from None
 

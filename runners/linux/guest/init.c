@@ -34,6 +34,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "tls.h"
+
 enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY, CUT, KINDS };
 enum { RUN, PROBE, HANG, FLOOD };
 #define CHUNK (32 << 10)
@@ -49,7 +51,7 @@ static void off(void) {
 }
 
 // 種類ごとの上限。一つの種類を溢れさせても、ほかの記録を押し出せない。合計はホスト側の上限（models.py）より小さくする。
-static const uint32_t ROOM[KINDS] = {[OUT] = 1 << 20, [ERR] = 1 << 20, [TRACE] = 4 << 20, [EVENTS] = 10 << 20, [PCAP] = 4 << 20,
+static const uint32_t ROOM[KINDS] = {[OUT] = 1 << 20, [ERR] = 1 << 20, [TRACE] = 4 << 20, [EVENTS] = 24 << 20, [PCAP] = 4 << 20,
                                      [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 9 << 20};
 static int unlimited;  // 上限を試す自己診断だけ
 
@@ -303,22 +305,35 @@ static void answer_names(int s) {
 
 static const char PAGE[] = "<html><body>SABLE simulated response</body></html>\n";
 
-// 先頭がHTTPの要求に見え、ヘッダーが終わったときだけ固定のページを返す。ほかは受け取るだけで、答えない。
+static void answer_page(int fd, int head_only) {
+    char reply[256];
+    int size = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n%s", sizeof PAGE - 1, head_only ? "" : PAGE);
+    if (send(fd, reply, (size_t)size, MSG_NOSIGNAL) > 0) shutdown(fd, SHUT_WR);
+}
+
+// 先頭がHTTPの要求に見えるときだけ、本文を受け取り終えるか二秒たったところで固定のページを返す。TLSの挨拶なら、答える子に任せる。ほかは受け取るだけで、答えない。
 static void serve(const int *listening, int names) {
     static struct {
         int fd;
         int64_t until;
+        int64_t answer;  // 本文を待つのをやめる時刻。0は、まだヘッダーの途中
+        uint64_t body;
         uint32_t got, tail;
-        char first[4];
-        uint8_t done;
+        char head[4096];
+        uint8_t done, chunked;
     } c[CONNECTIONS];
     struct pollfd p[PORT_COUNT + 1 + CONNECTIONS];
+    struct rlimit children = {96, 96};
+    setrlimit(RLIMIT_NPROC, &children), signal(SIGCHLD, SIG_IGN);
     for (;;) {
         int64_t now = now_ms();
         for (int i = 0; i < PORT_COUNT; ++i) p[i] = (struct pollfd){listening[i], POLLIN, 0};
         p[PORT_COUNT] = (struct pollfd){names, POLLIN, 0};
         for (int i = 0; i < CONNECTIONS; ++i) {
             if (c[i].fd && now > c[i].until) close(c[i].fd), c[i].fd = 0;
+            if (c[i].fd && c[i].answer && !c[i].done && (now > c[i].answer || (!c[i].body && !c[i].chunked)))
+                c[i].done = 1, c[i].until = now + 3000, answer_page(c[i].fd, c[i].head[0] == 'H');
             p[PORT_COUNT + 1 + i] = (struct pollfd){c[i].fd ? c[i].fd : -1, POLLIN, 0};
         }
         if (poll(p, PORT_COUNT + 1 + CONNECTIONS, 200) <= 0) continue;
@@ -326,6 +341,11 @@ static void serve(const int *listening, int names) {
         for (int i = 0; i < CONNECTIONS; ++i) {
             uint8_t data[4096];
             if (!p[PORT_COUNT + 1 + i].revents) continue;
+            if (!c[i].got && recv(c[i].fd, data, 3, MSG_PEEK) == 3 && data[0] == 22 && data[1] == 3) {
+                if (!fork()) fcntl(c[i].fd, F_SETFL, 0), tls_answer(c[i].fd);
+                close(c[i].fd), c[i].fd = 0;
+                continue;
+            }
             ssize_t n = recv(c[i].fd, data, sizeof data, 0);
             if (n <= 0) {
                 if (n < 0 && errno == EAGAIN) continue;
@@ -333,18 +353,22 @@ static void serve(const int *listening, int names) {
                 continue;
             }
             for (ssize_t k = 0; k < n && !c[i].done; ++k) {
-                if (c[i].got < 4) c[i].first[c[i].got] = (char)data[k];
-                if (c[i].got < 1u << 20) ++c[i].got;
                 c[i].tail = c[i].tail << 8 | data[k];
+                if (c[i].answer) {
+                    if (c[i].body) --c[i].body;
+                    if (c[i].chunked && c[i].tail == 0x0D0A0D0A) c[i].chunked = 0;
+                    continue;
+                }
+                if (c[i].got < sizeof c[i].head - 1) c[i].head[c[i].got++] = (char)data[k];
                 static const char *const verbs[] = {"GET ", "POST", "HEAD", "PUT "};
                 int http = 0;
-                for (int j = 0; j < 4; ++j) http |= !memcmp(c[i].first, verbs[j], 4);
+                for (int j = 0; j < 4; ++j) http |= !memcmp(c[i].head, verbs[j], 4);
                 if (!http || c[i].tail != 0x0D0A0D0A) continue;
-                char reply[256];
-                int size = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\n"
-                                    "Connection: close\r\n\r\n%s", sizeof PAGE - 1, c[i].first[0] == 'H' ? "" : PAGE);
-                c[i].done = 1, c[i].until = now + 3000;
-                if (send(c[i].fd, reply, (size_t)size, MSG_NOSIGNAL) > 0) shutdown(c[i].fd, SHUT_WR);
+                const char *length = strcasestr(c[i].head, "\ncontent-length:");
+                c[i].answer = now + 2000;
+                c[i].body = length ? strtoull(length + 16, NULL, 10) : 0;
+                c[i].chunked = strcasestr(c[i].head, "\ntransfer-encoding: chunked") != NULL;
+                if (strcasestr(c[i].head, "\nexpect: 100-continue")) send(c[i].fd, "HTTP/1.1 100 Continue\r\n\r\n", 25, MSG_NOSIGNAL);
             }
         }
         for (int i = 0; i < PORT_COUNT; ++i) {
@@ -370,6 +394,9 @@ static void simulated_service(void) {
         listening[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         need(listening[i] >= 0 && !bind(listening[i], (struct sockaddr *)&a, sizeof a) && !listen(listening[i], 16), "simulated service");
     }
+    // 実行部品は、ここにある証明書をWindowsの信頼するルートとして見せる
+    need((!mkdir("/vm/etc/ssl", 0755) || errno == EEXIST) && (!mkdir("/vm/etc/ssl/certs", 0755) || errno == EEXIST), "simulated authority");
+    need(!tls_prepare("/vm/etc/ssl/certs/ca-certificates.crt"), "simulated authority");
     pid_t pid = fork();
     need(pid >= 0, "simulated service");
     if (!pid) {
@@ -518,7 +545,18 @@ enum { POINT_COUNT = sizeof POINTS / sizeof *POINTS, POINT_SHIFT = 8 };
 // 検体がDLLなら、Windows付属のrundll32に読み込ませ、番号で指定した関数を呼ばせる。protocol.py と一致させる。
 enum { LIBRARY = 4, WIN32 = 8, ORDINAL_SHIFT = 16 };
 
-static void program(const char *name, int out, int err, unsigned processes, uint32_t flags) {
+// 検体がスクリプトなら、Windows付属のプログラムに渡す。番号は protocol.py の HOSTS と一致させる。
+enum { HOST_SHIFT = 4, HOST_MASK = 7, ARGUMENTS = 128, MAX_ARGUMENTS = 4096, MAX_WORDS = 24 };
+static char *const HOSTS[][7] = {
+    {NULL},
+    {"C:\\Windows\\System32\\cmd.exe", "/d", "/c", NULL},
+    {"C:\\Windows\\System32\\cscript.exe", "//NoLogo", NULL},
+    {"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", NULL},
+};
+enum { HOST_COUNT = sizeof HOSTS / sizeof *HOSTS };
+
+// arguments は、0で終わる語の並び
+static void program(const char *name, int out, int err, unsigned processes, uint32_t flags, char *arguments, uint32_t length) {
     const uint32_t points = flags >> POINT_SHIFT & ((1u << POINT_COUNT) - 1);
     char library[80], path[64], places[256] = "POCKETNT_BREAK=";
     struct rlimit p = {processes, processes}, none = {0, 0};
@@ -532,12 +570,16 @@ static void program(const char *name, int out, int err, unsigned processes, uint
         snprintf(places + used, sizeof places - used, "%s%s+%s", places[used - 1] == '=' ? "" : ",", name, POINTS[i]);
         for (char *c = places + used; *c && *c != '+'; ++c) *c = (char)tolower((unsigned char)*c);
     }
-    char *argv[] = {"/sable-runtime", "--root", "/rootfs", "--log", "/out/trace.log", "-v", path, NULL, NULL};
+    char *argv[] = {"/sable-runtime", "--root", "/rootfs", "--log", "/out/trace.log", "-v", [6 + 8 + MAX_WORDS] = NULL};
+    unsigned words = 6;
+    for (char *const *w = HOSTS[flags >> HOST_SHIFT & HOST_MASK]; *w; ++w) argv[words++] = *w;
+    argv[words++] = path;
     if (flags & LIBRARY) {
         snprintf(library, sizeof library, "%s,#%u", path, flags >> ORDINAL_SHIFT);
         snprintf(path, sizeof path, "C:\\Windows\\%s\\rundll32.exe", flags & WIN32 ? "SysWOW64" : "System32");
-        argv[7] = library;
+        argv[words++] = library;
     }
+    for (char *w = arguments; w < arguments + length && words < 6 + 8 + MAX_WORDS; w += strlen(w) + 1) argv[words++] = w;
     int null = open("/vm/dev/null", O_RDONLY);
     setsid();
     dup2(null, 0), dup2(out, 1), dup2(err, 2);
@@ -753,8 +795,18 @@ int main(void) {
     }
 
     need(head.count > 0, "no program");
-    need(!(head.flags & 0xf0) && (head.flags & 3) != 3 && !((head.flags & 0xffff) >> POINT_SHIFT >> POINT_COUNT) &&
+    uint32_t host = head.flags >> HOST_SHIFT & HOST_MASK;
+    need(host < HOST_COUNT && !(host && head.flags & LIBRARY) && (head.flags & 3) != 3 && !((head.flags & 0xffff) >> POINT_SHIFT >> POINT_COUNT) &&
              !(head.flags & LIBRARY) == !(head.flags >> ORDINAL_SHIFT), "flags");
+    // 引数は最後の項目に入っている。ファイルとしては置かない
+    static char arguments[MAX_ARGUMENTS + 1];
+    uint32_t length = 0;
+    if (head.flags & ARGUMENTS) {
+        need(head.count > 1, "arguments");
+        length = files[--head.count].size;
+        need(length && length <= MAX_ARGUMENTS && pread(disk, arguments, length, files[head.count].offset) == (ssize_t)length &&
+                 !arguments[length - 1], "arguments");
+    }
     prepare_root();
     for (uint32_t i = 0; i < head.count; ++i) {
         files[i].name[31] = 0;
@@ -774,7 +826,7 @@ int main(void) {
     int64_t deadline = now_ms() + head.seconds * 1000ll;
     pid_t pid = fork();
     need(pid >= 0, "fork");
-    if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags);
+    if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags, arguments, length);
     close(out[1]), close(err[1]);
     int left = 1;
     while (left && now_ms() < deadline) {

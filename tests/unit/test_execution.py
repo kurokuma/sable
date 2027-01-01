@@ -2,17 +2,20 @@
 
 import json
 import struct
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from sable.core import store as storing
 from sable.core.controller import Controller, Rejected
-from sable.core.fixtures import why_not_runnable
+from sable.core.fixtures import RunOptions, why_not_runnable
 from sable.core.models import Cleanup, ExecutionResult, JobState
 from sable.core.store import StoreError
 from sable.processing import behavior
-from sable.processing.integrity import check
+from sable.processing.integrity import check, decrypted
+from sable.processing.pipeline import network_iocs
 from sable.runners import protocol
 from sable.web.server import create_app
 
@@ -166,6 +169,83 @@ def test_guest_that_dies_keeps_its_records(lab, store, exe):
         c.wait(c.submit("F00", "x64", "standard").job_id, 60).state is JobState.failed
     )  # 登録済みの検体では基盤の失敗
     assert store.lockdown() is None
+
+
+@pytest.mark.case("SCR-02", "L0")
+def test_scripts_are_known_by_their_names(lab, store, exe):
+    c = lab()
+    store.permit_execution("試験")
+    for name, data, guest in (("A.BAT", b"@echo off", "sample.bat"), ("x.y.ps1", b"exit", "sample.ps1"),
+                              ("a.js", b"1", "sample.js"), ("a.vbs", exe, "sample.exe")):  # fmt: skip
+        (job,) = c.submit_bytes(name, data, execute=True)
+        job = c.wait(job.job_id, 60)
+        assert (job.state, job.variant) == (JobState.complete, "x64"), job.reason
+        assert c.backend.ran.pop()[0] == guest
+    assert store.get_report(job.job_id).execution.get("script") is None
+    for name in ("a.hta", "bat", "a.docm", ".txt"):
+        with pytest.raises(Rejected, match="スクリプト"):
+            c.submit_bytes(name, b"text", execute=True)
+    assert [protocol.script_flags(h) for h in protocol.HOSTS] == [16, 32, 48]
+
+
+@pytest.mark.case("RUN-01", "L0")
+def test_how_to_run_can_be_chosen(lab, store, allow, exe):
+    c = lab()
+    store.permit_execution("試験")
+    assert RunOptions(arguments='/s "a b" c"d e"f ""').words == ["/s", "a b", "cd ef", ""]
+    for bad in ({"arguments": 'a "b'}, {"arguments": "a\nb"}, {"arguments": "a " * 25}, {"arguments": "あ" * 2000},
+                {"seconds": 61}, {"seconds": 4}, {"entry": "x" * 600}, {"mode": 1}):  # fmt: skip
+        with pytest.raises(ValidationError):
+            RunOptions(**bad)
+    disk = protocol.fixture_disk([("sample.exe", b"MZ")], 5, words=["a", "b c"])
+    assert protocol.DISK.unpack_from(disk)[2:] == (protocol.FLAG_ARGUMENTS, 5, 2) and b"a\0b c\0" in disk
+    dll = allow.resolve("F27", "x64").read()
+    for entry, state in (("#2", "complete"), ("sable_f27_entry", "complete"), ("nothing", "rejected")):
+        (job,) = c.submit_bytes("a.dll", dll, execute=True, options=RunOptions(entry=entry, seconds=9))
+        assert c.wait(job.job_id, 60).state == state
+        if state == "complete":
+            r = store.get_report(job.job_id)
+            assert r.execution["library"]["ordinal"] == 2 and r.execution["requested"]["entry"] == entry
+            assert r.policy["limits"]["wall_timeout_seconds"] == 9
+    with pytest.raises(Rejected, match="DLLだけ"):
+        c.submit_bytes("a.exe", exe, execute=True, options=RunOptions(entry="x"))
+    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
+        ask = AUTH | {"X-SABLE-Execute": "1", "X-SABLE-Name": "a.exe"}
+        given = quote(json.dumps({"arguments": "/日本語", "seconds": 7}))
+        (job,) = web.post("/api/v1/uploads", headers=ask | {"X-SABLE-Options": given}, content=exe).json()
+        c.wait(job["job_id"], 60)
+        assert store.get_report(job["job_id"]).execution["requested"]["arguments"] == "/日本語"
+        for bad in ("{", "[]", quote('{"seconds": 900}')):
+            assert web.post("/api/v1/uploads", headers=ask | {"X-SABLE-Options": bad}, content=exe).status_code == 422
+
+
+@pytest.mark.case("TLS-02", "L1")
+def test_decrypted_contents_belong_to_their_connection():
+    tls = {"source": "192.0.2.2", "source_port": 4000, "destination": "198.18.0.1", "destination_port": 443,
+           "tls": {"server_name": "a"}}  # fmt: skip
+    inner = {"source": "127.0.0.2", "source_port": 4000, "destination": "127.0.0.2", "destination_port": 80}
+    other = inner | {"source_port": 4001}
+    assert decrypted([tls, inner, other], []) == {0: inner}
+    mine = {"parameters": {"operation": "connect", "address": "[::ffff:127.0.0.2]:80"}}
+    assert decrypted([tls, inner], [mine]) == {}
+
+
+@pytest.mark.case("TLS-02", "L1")
+def test_what_windows_itself_contacts_is_not_an_indicator():
+    def flow(to, pid_is_background=False, name=None):
+        dns = [
+            {"questions": [{"name": name}], "answers": a, "evidence_ref": "d"}
+            for a in ([], [{"type": "A", "value": to}])
+        ]
+        return {"protocol": "udp" if name else "tcp", "destination": "192.0.2.53" if name else to, "http": [],
+                "dns": dns if name else [], "tls": None, "evidence_ref": "f",
+                "background": pid_is_background}  # fmt: skip
+
+    flows = [flow("198.18.0.1", name="mine"), flow("198.18.0.2", name="windows"), flow("198.18.0.3", name="unused"),
+             flow("198.18.0.1"), flow("198.18.0.2", True)]  # fmt: skip
+    assert {i.value for i in network_iocs(flows, "observed", True)} == {"mine", "unused"}
+    flows.append(flow("198.18.0.2"))  # 検体も接続したなら入れる
+    assert {i.value for i in network_iocs(flows, "observed", True)} == {"mine", "windows", "unused"}
 
 
 # --- 記録の突合せ。偽の記録はすべて合成したもので、検体にVM内の記録を書き換えさせてはいない ---

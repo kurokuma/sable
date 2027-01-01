@@ -3,7 +3,7 @@ set -eu
 version=$(ls /lib/modules)
 root=/tmp/root
 mkdir -p $root/modules $root/proc $root/sys $root/dev $root/base $root/scratch $root/vm $root/sbin $root/etc /out
-gcc -static -O2 -Wall -Wextra -Werror -o $root/init /src/init.c -lz
+gcc -static -O2 -Wall -Wextra -Werror -o $root/init /src/init.c /src/tls.c -lssl -lcrypto -lzstd -lz
 cp "$(command -v mke2fs)" $root/sbin/
 ldd $root/sbin/mke2fs | grep -o '/[^ ]*' | while read -r lib; do mkdir -p "$root$(dirname "$lib")"; cp "$lib" "$root$lib"; done
 : > $root/modules/order

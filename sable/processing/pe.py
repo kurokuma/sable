@@ -37,8 +37,8 @@ def hashes(data: bytes) -> dict[str, Any]:
 COM = frozenset({"dllmain", "dllcanunloadnow", "dllgetclassobject", "dllunregisterserver", "dllinstall"})
 
 
-def library_entry(pe: Any) -> dict[str, Any] | None:
-    """DLLを動かす時に呼ぶ関数を一つ選ぶ。登録用の関数、そのほかの関数、COMの関数の順。"""
+def library_entries(pe: Any) -> list[dict[str, Any]]:
+    """DLLを動かす時に呼べる関数。先頭が既定で、登録用の関数、そのほかの関数、COMの関数の順。"""
     code = [(s.VirtualAddress, s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData))
             for s in pe.sections if s.Characteristics & 0x20000000]  # fmt: skip
     found = []
@@ -48,10 +48,7 @@ def library_entry(pe: Any) -> dict[str, Any] | None:
         name = text(s.name) if s.name else ""
         plain = name.lstrip("_").split("@")[0].lower()
         found.append((0 if plain == "dllregisterserver" else 2 if plain in COM else 1, s.ordinal, name))
-    if not found:
-        return None
-    _, ordinal, name = min(found)
-    return {"ordinal": ordinal, "name": name or f"#{ordinal}"}
+    return [{"ordinal": ordinal, "name": name or f"#{ordinal}"} for _, ordinal, name in sorted(found)]
 
 
 def _resources(pe: Any, data: bytes) -> list[dict[str, Any]]:
@@ -77,6 +74,7 @@ def run(data: bytes, _: list[str]) -> dict[str, Any]:
         pe = pefile.PE(data=data)
     except pefile.PEFormatError as e:
         raise ValueError(f"PEとして解釈できない: {e}") from None
+    entries = library_entries(pe) if pe.FILE_HEADER.Characteristics & 0x2000 else []
     sections = []
     for s in pe.sections[:96]:
         body = s.get_data()
@@ -102,7 +100,8 @@ def run(data: bytes, _: list[str]) -> dict[str, Any]:
         "imports": imports,
         "imphash": pe.get_imphash(),
         "exports": [text(s.name) if s.name else f"#{s.ordinal}" for s in exported[:MAX_ITEMS]],
-        "library_entry": library_entry(pe) if pe.FILE_HEADER.Characteristics & 0x2000 else None,
+        "library_entry": entries[0] if entries else None,
+        "library_entries": entries,
         "resources": _resources(pe, data),
         # 署名は有無だけを示す。検証はしていない。
         "signature": {"present": bool(security.VirtualAddress and security.Size), "verified": None},

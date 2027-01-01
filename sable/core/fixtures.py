@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from .models import Limits, Model, Profile, Sha256
 
@@ -155,6 +156,47 @@ class Resolved(Model):
         return _read_verified(self.path, self.sha256)
 
 
+class RunOptions(Model):
+    """投入した検体を、VMでどう動かすか。"""
+
+    arguments: Annotated[str, Field(max_length=2048)] = ""
+    """コマンドラインの引数。空白で区切り、空白を含む語は二重引用符で囲む。"""
+    entry: Annotated[str, Field(max_length=512)] = ""
+    """DLLで呼ぶ関数の名前か、#番号。空なら自動で選ぶ。"""
+    seconds: Annotated[int, Field(ge=5, le=60)] = 60
+
+    @field_validator("arguments")
+    @classmethod
+    def _plain(cls, value: str) -> str:
+        if any(ord(c) < 32 or 0xD800 <= ord(c) < 0xE000 for c in value):
+            raise ValueError("引数に使えない文字がある")
+        if value.count('"') % 2:
+            raise ValueError("引数の二重引用符が閉じていない")
+        words = split(value)
+        if len(words) > 24 or sum(len(w.encode()) + 1 for w in words) > 4096:  # ゲストのinitの上限
+            raise ValueError("引数が長すぎる")
+        return value
+
+    @property
+    def words(self) -> list[str]:
+        return split(self.arguments)
+
+
+def split(line: str) -> list[str]:
+    return [w.replace('"', "") for w in re.findall(r'(?:[^\s"]|"[^"]*")+', line)]
+
+
+# 拡張子で決める。中身がPEなら、名前にかかわらずプログラムとして扱う
+SCRIPTS = {".bat": "cmd.exe", ".cmd": "cmd.exe", ".js": "cscript.exe", ".jse": "cscript.exe", ".vbs": "cscript.exe",
+           ".vbe": "cscript.exe", ".wsf": "cscript.exe", ".ps1": "powershell.exe"}  # fmt: skip
+
+
+def script(name: str, data: bytes) -> str | None:
+    """スクリプトの拡張子。スクリプトでなければNone。"""
+    suffix = name[name.rfind(".") :].lower()
+    return suffix if suffix in SCRIPTS and data[:2] != b"MZ" else None
+
+
 UPLOAD = "UPLOAD"  # fixture_idの形式に合わないので、allowlistに登録されることはない
 MAX_UPLOAD_BYTES = 32 << 20
 
@@ -162,7 +204,7 @@ MAX_UPLOAD_BYTES = 32 << 20
 class Uploaded:
     """利用者が投入した検体。中身は信用しない。
 
-    execute は、利用者がこの一件の実行を求めたこと。これだけでは実行せず、機器の承認を Controller が別に確かめる。
+    run は、利用者がこの一件の実行を求めた時の指定。これだけでは実行せず、機器の承認を Controller が別に確かめる。
     """
 
     kind = "upload"
@@ -176,14 +218,17 @@ class Uploaded:
         data: bytes,
         source: Literal["upload", "archive", "url"],
         origin: str = "",
-        execute: bool = False,
+        run: RunOptions | None = None,
     ) -> None:
-        self.execute = execute
+        execute = run is not None
+        self.execute, self.run = execute, run or RunOptions()
+        suffix = script(name, data) if execute else None
+        self.script_host = SCRIPTS[suffix] if suffix else None
         self.library = bool(execute and is_library(data))
-        self.guest_name = "sample.dll" if self.library else "sample.exe"
-        self.variant = machine(data) or "file" if execute else "file"
+        self.guest_name = f"sample{suffix or ('.dll' if self.library else '.exe')}"
+        self.variant = "x64" if suffix else machine(data) or "file" if execute else "file"
         self.profiles = [Profile.static, Profile.standard] if execute else [Profile.static]
-        self.limits = Limits(max_artifacts=64)
+        self.limits = Limits(max_artifacts=64, wall_timeout_seconds=self.run.seconds)
         self.name, self.source, self.origin = name[:512], source, origin[:4096]
         self.sha256, self.size = sha256(data), len(data)
         self._data = data
@@ -211,10 +256,12 @@ def is_library(data: bytes) -> bool:
     return bool(int.from_bytes(_headers(data)[22:24], "little") & 0x2000)
 
 
-def why_not_runnable(data: bytes) -> str | None:
+def why_not_runnable(data: bytes, name: str = "") -> str | None:
     """VMで実行できる形か。動くことの保証ではなく、明らかに動かないものを先に断る。"""
+    if script(name, data):
+        return None
     if data[:2] != b"MZ" or len(data) < 64:
-        return "Windowsの実行ファイル（PE）ではない"
+        return "Windowsの実行ファイル（PE）でも、対応しているスクリプトでもない"
     if not (head := _headers(data)):
         return "PEヘッダーが壊れている"
     if not machine(data):
