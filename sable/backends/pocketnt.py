@@ -13,7 +13,7 @@ from typing import Any
 from ..core.fixtures import Resolved
 from ..core.models import Availability, Capabilities, ExecutionResult, Limits
 from ..core.policy import DriveSpec, VMSpec, check_host, check_spec
-from ..runners import protocol, qemu
+from ..runners import jail, protocol, qemu
 from ..runners.images import GuestFiles, ImageError, load_base, load_guest
 
 VERSION = "0.6.1"
@@ -60,6 +60,8 @@ class PocketNT:
             bad.append("実行ランナーはLinux x86_64のみ実装済み")
         if self.qemu is None:
             bad.append("qemu-system-x86_64がない")
+        if not bad:
+            bad += jail.check(self.qemu)
         try:
             load_guest(self.guest_dir)
         except (ImageError, ValueError, OSError) as e:
@@ -102,7 +104,7 @@ class PocketNT:
         with scratch.open("wb") as f:
             f.truncate(limits.scratch_mib << 20)
         return VMSpec(
-            qemu=self.qemu or "", kernel=guest.kernel, initrd=guest.initrd, channel=str(job / "obs.sock"),
+            qemu=self.qemu or "", kernel=guest.kernel, initrd=guest.initrd,
             job_dir=str(job), limits=limits,
             drives=[DriveSpec(role="base", path=str(base), readonly=True),
                     DriveSpec(role="fixture", path=str(fixture), readonly=True),

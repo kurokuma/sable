@@ -71,7 +71,8 @@ def _landlock(read_paths: list[Path], exec_paths: list[Path]) -> None:
     os.close(ruleset)
 
 
-def _seccomp(may_exec: bool) -> None:
+def filter_program(allowed: set[str]) -> bytes:
+    """禁止する呼出しの一覧から作ったBPF。allowed は例外として許すもの。"""
     machine = platform.machine()
     if machine not in _ARCH:
         raise SandboxError(f"未対応のCPU: {machine}")
@@ -85,17 +86,22 @@ def _seccomp(may_exec: bool) -> None:
     prog += [(jeq, 0, 1, _CLONE3), (ret, 0, 0, enosys)]
     for name, numbers in _DENY.items():
         nr = numbers[column]
-        if nr is not None and not (may_exec and name == "execve"):
+        if nr is not None and name not in allowed:
             prog += [(jeq, 0, 1, nr), (ret, 0, 0, eperm)]
     # cloneはスレッド生成だけ許可
     prog += [(jeq, 0, 3, _CLONE[column]), (load, 0, 0, 16), (jset, 1, 0, 0x00010000), (ret, 0, 0, eperm)]
     prog += [(ret, 0, 0, allow)]
-    code = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *i) for i in prog))
+    return b"".join(struct.pack("<HBBI", *i) for i in prog)
+
+
+def _seccomp(may_exec: bool) -> None:
+    program = filter_program({"execve"} if may_exec else set())
+    code = ctypes.create_string_buffer(program, len(program))
 
     class Program(ctypes.Structure):
         _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
-    fprog = Program(len(prog), ctypes.addressof(code))
+    fprog = Program(len(program) // 8, ctypes.addressof(code))
     _check(_libc.prctl(_PR_SET_SECCOMP, 2, ctypes.byref(fprog), 0, 0), "seccomp")
 
 

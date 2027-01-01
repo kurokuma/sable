@@ -1,17 +1,14 @@
 """使い捨てmicroVMの作成・監視・破棄（Linux/KVM）。
 
-ゲストにNIC、共有フォルダ、ホスト機器を一切与えない。入力は読み取り専用ディスク、
+ゲストにNIC、共有フォルダ、ホスト機器を一切与えない。QEMU自体も jail.py の囲いの中で動かす。入力は読み取り専用ディスク、
 出力は一方向の仮想シリアル一本だけ。ゲスト由来のデータをコマンドやパスとして解釈しない。
 """
 
 from __future__ import annotations
 
-import ctypes
 import os
-import resource
 import selectors
 import shutil
-import signal
 import socket
 import subprocess
 import threading
@@ -20,54 +17,50 @@ from pathlib import Path
 
 from ..core.models import Cleanup, ExecutionResult
 from ..core.policy import PolicyViolation, VMSpec, check_host, check_spec
+from ..processing.sandbox import SandboxError
+from . import jail
 from .protocol import CLOCK, Decoder, Kind, ProtocolError
 
 BOOT_GRACE = 20.0
-PID_FILE = "qemu.pid"
-_libc = ctypes.CDLL(None, use_errno=True)
+MACHINE = ("mem-merge=off", "dump-guest-core=off", "isa-serial=off", "rtc=off")
+CHANNEL = "@obs"
+"""接続済みの観測チャネルの番号に、起動時に置き換える。"""
+
+
+def jailed(spec: VMSpec) -> bool:
+    """囲いを省けるのは、検体を載せず、KVMも使わない自己診断だけ。"""
+    return not (spec.selftest and spec.accel == "tcg")
 
 
 def build_argv(spec: VMSpec) -> list[str]:
     bad = check_spec(spec)
     if bad:
         raise PolicyViolation(bad)
+    names = jail.files(spec) if jailed(spec) else {}
+    kvm = spec.accel == "kvm"
     argv = [
         spec.qemu, "-nodefaults", "-no-user-config", "-display", "none", "-monitor", "none", "-no-reboot",
         "-nic", "none",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-        "-M", f"microvm,accel={spec.accel}", "-cpu", "host" if spec.accel == "kvm" else "max",
+        # メモリの重複共有は、ほかのプロセスの内容を推測する手がかりになるので切る
+        "-M", ",".join(["microvm", f"accel={spec.accel}", *MACHINE]),
+        # 入れ子の仮想化と性能カウンターは、KVMの攻撃面を広げるだけなので見せない
+        "-cpu", "host,svm=off,vmx=off,pmu=off" if kvm else "max",
         "-smp", str(spec.limits.vcpus), "-m", f"{spec.limits.memory_mib}M",
-        "-kernel", spec.kernel, "-initrd", spec.initrd,
+        "-kernel", names.get(spec.kernel, spec.kernel),
+        "-initrd", names.get(spec.initrd, spec.initrd),
         "-append", "quiet loglevel=0 panic=-1 reboot=t",
         "-device", "virtio-serial-device,max_ports=2",
-        "-chardev", f"socket,id=obs,path={spec.channel},server=off",
+        "-chardev", f"socket,id=obs,fd={CHANNEL}",
         "-device", "virtserialport,chardev=obs,name=sable.obs",
     ]  # fmt: skip
     for d in spec.drives:
-        mode = "on" if d.readonly else "off"
+        file, mode = names.get(d.path, d.path), "on" if d.readonly else "off"
         argv += [
-            "-drive", f"id={d.role},if=none,format=raw,file={d.path},readonly={mode},file.locking=off",
+            "-drive", f"id={d.role},if=none,format=raw,file={file},readonly={mode},file.locking=off",
             "-device", f"virtio-blk-device,drive={d.role},serial={d.role}",
         ]  # fmt: skip
     return argv
-
-
-def _child_limits(file_bytes: int) -> None:
-    # 親が落ちたらVMも落とす。ディスクに書ける量はscratchの大きさまで。
-    _libc.prctl(1, signal.SIGKILL, 0, 0, 0)
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (file_bytes, file_bytes))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
-
-
-def _alive(pid: int, job_dir: Path) -> bool:
-    """PID再利用を避けるため、コマンドラインにジョブ領域が含まれるものだけを対象にする。"""
-    try:
-        if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            return False
-        return os.fsencode(job_dir) in Path(f"/proc/{pid}/cmdline").read_bytes()
-    except (OSError, IndexError):
-        return False
 
 
 def _usage(pid: int) -> dict[str, int]:
@@ -84,22 +77,14 @@ def _usage(pid: int) -> dict[str, int]:
 
 
 def destroy(job_dir: Path, process: subprocess.Popen[bytes] | None = None) -> Cleanup:
-    """VMを止め、差分を消し、両方がなくなったことを確かめる。"""
+    """VMと囲いを止め、差分を消し、両方がなくなったことを確かめる。"""
     try:
-        pid = process.pid if process else int((job_dir / PID_FILE).read_text())
-    except (OSError, ValueError):
-        pid = 0
-    try:
+        gone = jail.kill(job_dir)
         if process:
             if process.poll() is None:
                 process.kill()
             process.wait(10)
-        elif pid and _alive(pid, job_dir):
-            os.kill(pid, signal.SIGKILL)
-            deadline = time.monotonic() + 10
-            while _alive(pid, job_dir) and time.monotonic() < deadline:
-                time.sleep(0.02)
-        if pid and _alive(pid, job_dir):
+        if not gone:
             return Cleanup(status="failed", detail="VMプロセスが残っている")
         if job_dir.exists():
             shutil.rmtree(job_dir)
@@ -129,96 +114,91 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
     detail = ""
     vm_start_ms: int | None = None
     process: subprocess.Popen[bytes] | None = None
-    listener = socket.socket(socket.AF_UNIX)
-    connection: socket.socket | None = None
+    connection, far = socket.socketpair()
+    filters = -1
     try:
-        listener.bind(spec.channel)
-        os.chmod(spec.channel, 0o600)
-        listener.listen(1)
         begin = time.monotonic()
-        file_bytes = max(limits.scratch_mib << 20, 1 << 20)
+        argv = [a.replace(CHANNEL, str(far.fileno())) for a in argv]
+        keep = [far.fileno()]
+        if jailed(spec):
+            filters = jail.seccomp_fd()
+            keep.append(filters)
+            argv = jail.command(spec, filters, argv)
         process = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=job_dir,
-            env={"PATH": "/usr/bin:/bin"}, start_new_session=True,
-            preexec_fn=lambda: _child_limits(file_bytes),  # noqa: PLW1509
+            env={"PATH": "/usr/bin:/bin"}, start_new_session=True, pass_fds=keep,
+            preexec_fn=lambda: jail.restrict(spec, boot_grace),  # noqa: PLW1509
         )  # fmt: skip
-        (job_dir / PID_FILE).write_text(str(process.pid))
-        listener.settimeout(0.1)
+        far.close()  # こちらに残すと、QEMUが落ちたことに気づけない
         deadline = begin + boot_grace
-        while connection is None and process.poll() is None and time.monotonic() < deadline:
-            try:
-                connection, _ = listener.accept()
-            except TimeoutError:
-                continue
-        if connection is None:
-            detail = "QEMUが起動しなかった"
-        else:
-            connection.setblocking(False)
-            decoder = Decoder()
-            with selectors.DefaultSelector() as selector:
-                selector.register(connection, selectors.EVENT_READ)
-                while True:
-                    now = time.monotonic()
-                    if cancel is not None and cancel.is_set():
-                        stop = "cancelled"
+        connection.setblocking(False)
+        decoder = Decoder()
+        with selectors.DefaultSelector() as selector:
+            selector.register(connection, selectors.EVENT_READ)
+            while True:
+                now = time.monotonic()
+                if cancel is not None and cancel.is_set():
+                    stop = "cancelled"
+                    break
+                if now >= deadline:
+                    stop = "timeout" if started else "runner_error"
+                    detail = "時間上限" if started else "ゲストが準備完了にならなかった"
+                    break
+                if not selector.select(min(0.1, deadline - now)):
+                    continue
+                data = connection.recv(64 << 10)
+                if not data:
+                    detail = "終了通知の前に観測チャネルが閉じた" if started else "QEMUが起動しなかった"
+                    break
+                done = False
+                for kind, payload in decoder.feed(data):
+                    if kind is Kind.READY:
+                        if started:
+                            raise ProtocolError("準備完了が重複している")
+                        started, ready = True, time.monotonic()
+                        vm_start_ms = int((ready - begin) * 1000)
+                        # ゲスト側の上限が先に働き、途中までの記録を送る猶予を残す
+                        deadline = time.monotonic() + limits.wall_timeout_seconds + 5
+                    elif kind is Kind.EXIT:
+                        if len(payload) != 8:
+                            raise ProtocolError("終了通知の長さが不正")
+                        exit_code = int.from_bytes(payload[:4], "little")
+                        timed_out = int.from_bytes(payload[4:], "little")
+                        stop = "timeout" if timed_out else "exited"
+                        if timed_out:
+                            exit_code = None
+                        done = True
                         break
-                    if now >= deadline:
-                        stop = "timeout" if started else "runner_error"
-                        detail = "時間上限" if started else "ゲストが準備完了にならなかった"
+                    elif kind is Kind.CLOCK:
+                        if len(payload) != CLOCK.size or len(clocks) >= 2:
+                            raise ProtocolError("時刻通知が不正")
+                        clocks.append(CLOCK.unpack(payload))
+                    elif kind is Kind.ERROR:
+                        detail = "ゲスト初期化エラー: " + payload[:200].decode("ascii", "replace")
+                        done = True
                         break
-                    if not selector.select(min(0.1, deadline - now)):
-                        continue
-                    data = connection.recv(64 << 10)
-                    if not data:
-                        detail = "終了通知の前に観測チャネルが閉じた"
-                        break
-                    done = False
-                    for kind, payload in decoder.feed(data):
-                        if kind is Kind.READY:
-                            if started:
-                                raise ProtocolError("準備完了が重複している")
-                            started, ready = True, time.monotonic()
-                            vm_start_ms = int((ready - begin) * 1000)
-                            # ゲスト側の上限が先に働き、途中までの記録を送る猶予を残す
-                            deadline = time.monotonic() + limits.wall_timeout_seconds + 5
-                        elif kind is Kind.EXIT:
-                            if len(payload) != 8:
-                                raise ProtocolError("終了通知の長さが不正")
-                            exit_code = int.from_bytes(payload[:4], "little")
-                            timed_out = int.from_bytes(payload[4:], "little")
-                            stop = "timeout" if timed_out else "exited"
-                            if timed_out:
-                                exit_code = None
-                            done = True
+                    else:
+                        room = limits.max_log_bytes - total
+                        if len(payload) > room:
+                            sinks[kind] += payload[: max(room, 0)]
+                            total, dropped, stop, done = limits.max_log_bytes, dropped + 1, "limit", True
                             break
-                        elif kind is Kind.CLOCK:
-                            if len(payload) != CLOCK.size or len(clocks) >= 2:
-                                raise ProtocolError("時刻通知が不正")
-                            clocks.append(CLOCK.unpack(payload))
-                        elif kind is Kind.ERROR:
-                            detail = "ゲスト初期化エラー: " + payload[:200].decode("ascii", "replace")
-                            done = True
-                            break
-                        else:
-                            room = limits.max_log_bytes - total
-                            if len(payload) > room:
-                                sinks[kind] += payload[: max(room, 0)]
-                                total, dropped, stop, done = limits.max_log_bytes, dropped + 1, "limit", True
-                                break
-                            sinks[kind] += payload
-                            total += len(payload)
-                    if done:
-                        break
+                        sinks[kind] += payload
+                        total += len(payload)
+                if done:
+                    break
     except ProtocolError as e:
         stop, detail = "runner_error", str(e)
-    except OSError as e:
-        stop, detail = "runner_error", f"ランナーの障害: {type(e).__name__}: {e.strerror}"
+    except (OSError, subprocess.SubprocessError, SandboxError) as e:
+        stop, detail = "runner_error", f"ランナーの障害: {type(e).__name__}: {e}"
     finally:
-        listener.close()
-        if connection is not None:
-            connection.close()
+        far.close()
+        connection.close()
+        if filters >= 0:
+            os.close(filters)
         ended = time.monotonic()
-        metrics = _usage(process.pid) if process else {}
+        inner = jail.qemu_pid(job_dir) if jailed(spec) else process and process.pid
+        metrics = _usage(inner) if inner else {}
         cleanup = destroy(job_dir, process)
         metrics["destroy_ms"] = int((time.monotonic() - ended) * 1000)
         if ready:

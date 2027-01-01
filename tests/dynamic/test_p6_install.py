@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from sable import __version__
+
 ROOT = Path(__file__).resolve().parents[2]
 real = pytest.mark.skipif(not os.environ.get("SABLE_INSTALL"), reason="DockerとKVMのある実機でのみ実行")
 
@@ -71,15 +73,15 @@ def test_linux_x64(place):
     newer = place / "source"
     shutil.copytree(first, newer)
     text = (newer / "pyproject.toml").read_text()
-    (newer / "pyproject.toml").write_text(text.replace('version = "0.1.0"', 'version = "0.1.1"'))
+    (newer / "pyproject.toml").write_text(text.replace(f'version = "{__version__}"', 'version = "99.0.0"'))
     second = unpack(newer, place / "three")[1]
     assert "保存データの複製" in run(second / "packaging/install.sh", "install")
-    assert os.readlink(prefix / "current") == "releases/0.1.1" and len(list((data / "backups").iterdir())) == 1
+    assert os.readlink(prefix / "current") == "releases/99.0.0" and len(list((data / "backups").iterdir())) == 1
     assert [j["job_id"] for j in json.loads(run(command, "jobs"))] == [job["job_id"]]
 
     installer = second / "packaging/install.sh"
     run(installer, "rollback")
-    assert os.readlink(prefix / "current") == "releases/0.1.0" and json.loads(run(command, "verify"))["ok"]
+    assert os.readlink(prefix / "current") == f"releases/{__version__}" and json.loads(run(command, "verify"))["ok"]
 
     other = place / "bin/other"
     other.write_text("x")

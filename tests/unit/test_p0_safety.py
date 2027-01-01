@@ -136,7 +136,7 @@ def spec(tmp_path):
     for p in (base, job / "fixture.img", job / "scratch.img"):
         p.write_bytes(b"x")
     return VMSpec(
-        qemu="/usr/bin/qemu", kernel="/k", initrd="/i", channel=str(job / "s"), job_dir=str(job), limits=Limits(),
+        qemu="/usr/bin/qemu", kernel="/k", initrd="/i", job_dir=str(job), limits=Limits(),
         drives=[DriveSpec(role="base", path=str(base), readonly=True),
                 DriveSpec(role="fixture", path=str(job / "fixture.img"), readonly=True),
                 DriveSpec(role="scratch", path=str(job / "scratch.img"), readonly=False)],
@@ -158,7 +158,6 @@ def drive(spec, n, **change):
         lambda s: {"passthrough": ["usb"]},
         lambda s: {"accel": "tcg"},
         lambda s: {"selftest": True},
-        lambda s: {"channel": "/tmp/outside"},
         lambda s: {"drives": s.drives[:2]},
         lambda s: {"drives": [*s.drives, s.drives[2]]},
         lambda s: drive(s, 0, readonly=False),

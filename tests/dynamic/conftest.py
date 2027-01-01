@@ -6,7 +6,7 @@ import pytest
 from sable.backends.pocketnt import PocketNT
 from sable.core.controller import Controller
 from sable.core.models import JobState, Profile
-from sable.runners import qemu
+from sable.runners import jail
 
 
 @pytest.fixture
@@ -14,8 +14,8 @@ def lab(tmp_path, store, allow, monkeypatch):
     home = Path(os.environ["SABLE_HOME"])
     backend = PocketNT(tmp_path / "rt", home / "guest", home / "base")
     booted = []
-    build = qemu.build_argv
-    monkeypatch.setattr(qemu, "build_argv", lambda s: booted.append(build(s)) or booted[-1])  # 記録だけで変更しない
+    build = jail.command
+    monkeypatch.setattr(jail, "command", lambda *a: booted.append(build(*a)) or booted[-1])  # 記録だけで変更しない
     controller = Controller(store, allow, backend)
 
     def go(fid, profile=Profile.standard, points=None):

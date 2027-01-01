@@ -30,7 +30,6 @@ class VMSpec(Model):
     kernel: str
     initrd: str
     drives: list[DriveSpec] = []
-    channel: str
     job_dir: str
     limits: Limits
     nics: list[str] = []
@@ -65,9 +64,7 @@ def check_spec(spec: VMSpec) -> list[str]:
             bad.append(f"{d.role}ディスクがジョブ専用領域の外にある")
         if path.is_symlink() or not path.is_file():
             bad.append(f"{d.role}ディスクが通常ファイルではない")
-    if not Path(spec.channel).resolve().is_relative_to(job):
-        bad.append("観測チャネルがジョブ専用領域の外にある")
-    for value in [spec.qemu, spec.kernel, spec.initrd, spec.channel, *(d.path for d in spec.drives)]:
+    for value in [spec.qemu, spec.kernel, spec.initrd, *(d.path for d in spec.drives)]:
         # QEMUのオプション構文ではカンマが区切りになる
         if "," in value or "\n" in value:
             bad.append("パスに使用できない文字がある")

@@ -38,7 +38,7 @@ install)
   [ "$(uname -sm)" = "Linux x86_64" ] || die "この版が対応するのはLinux x86_64だけ（$(uname -sm)）"
   ! grep -qi microsoft /proc/sys/kernel/osrelease || die "WSL2は対象外"
   [ "$(id -u)" != 0 ] || die "rootでは入れない"
-  for c in docker python3 qemu-system-x86_64 mksquashfs flock; do command -v "$c" > /dev/null || die "$c がない"; done
+  for c in docker python3 qemu-system-x86_64 bwrap mksquashfs flock; do command -v "$c" > /dev/null || die "$c がない"; done
   [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm を使えない。kvmグループを確認する"
   cd "$here"; [ -f VERSION ] || die "配布用アーカイブを展開した場所から実行する"
   sha256sum -c --quiet --strict SHA256SUMS || die "中身がチェックサムと一致しない"

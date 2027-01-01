@@ -11,7 +11,7 @@ import pytest
 
 from sable.backends.pocketnt import PocketNT
 from sable.core.models import Limits
-from sable.runners import images, qemu
+from sable.runners import images, jail, qemu
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SABLE_RUNNER_SELFTEST"), reason="自己診断イメージでのみ実行")
 STUB = Path(os.environ.get("SABLE_STUB", "/opt/sable-stub/stub.squashfs"))
@@ -34,9 +34,12 @@ def run(tmp_path, allow, monkeypatch):
     monkeypatch.setattr("sable.backends.pocketnt.load_base", lambda _: (STUB, info))
     if not KVM:  # この試験だけ、ホスト条件とKVM必須を外す。製品コードに迂回路は作らない
         monkeypatch.setattr(qemu, "check_host", lambda: [])
+        monkeypatch.setattr(qemu, "jailed", lambda _: False)
+        monkeypatch.setattr(jail, "check", lambda _: [])  # Docker内では囲いを作れない。囲いは実機の試験で確かめる
+        monkeypatch.setattr(jail, "OVERHEAD", 8 << 30)  # TCGは命令の変換に、KVMでは要らない大きな領域を確保する
         build = qemu.build_argv
         monkeypatch.setattr(qemu, "build_argv", lambda s: [
-            {"microvm,accel=kvm": "microvm,accel=tcg", "host": "max"}.get(a, a) for a in build(s)])  # fmt: skip
+            "max" if a.startswith("host,") else a.replace("accel=kvm", "accel=tcg") for a in build(s)])  # fmt: skip
         monkeypatch.setattr(qemu.run, "__defaults__", (None, 15))
 
     def go(fid, seconds=10):

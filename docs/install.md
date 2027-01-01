@@ -2,15 +2,15 @@
 
 対応するのはLinux x86_64だけです。macOSとLinux ARM64のランナーはまだありません。WSL2、コンテナの中、rootでは導入を拒否します。
 
-必要なもの: Python 3.12、Docker、QEMU、`mksquashfs`、利用者が使える `/dev/kvm`。Ubuntu系では `sudo apt install qemu-system-x86 squashfs-tools docker.io python3-venv` で入ります。
+必要なもの: Python 3.12、Docker、QEMU、bubblewrap、`mksquashfs`、利用者が使える `/dev/kvm`。Ubuntu系では `sudo apt install qemu-system-x86 bubblewrap squashfs-tools docker.io python3-venv` で入ります。Ubuntu 23.10以降は非特権の名前空間をAppArmorで制限しているため、QEMUの囲いを作れず、VMでの実行が無効になることがあります。その場合は `sable health` が理由を表示します。
 
 ## 導入
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf sable-0.1.0-linux-x64.tar.gz
-bash sable-0.1.0/packaging/install.sh install
-bash sable-0.1.0/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
+tar -xzf sable-0.1.1-linux-x64.tar.gz
+bash sable-0.1.1/packaging/install.sh install
+bash sable-0.1.1/packaging/install.sh windows   # VMで実行する場合。約14GBの空きが必要
 sable health
 ```
 

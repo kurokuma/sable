@@ -63,7 +63,7 @@ def test_two_jobs_are_independent(lab, allow):
         check(allow, "F00", outcome)
         jobs.append(outcome[0].job_id)
     assert len(set(jobs)) == 2
-    scratch = [next(a for a in argv if "scratch.img" in a) for argv in lab.booted]
+    scratch = [next(a for a in argv if a.endswith("/scratch.img")) for argv in lab.booted]
     assert scratch[0] != scratch[1]
     with base.open("rb") as f:  # キャッシュを使わず、共有される唯一の入力が変わっていないことを確かめる
         assert hashlib.file_digest(f, "sha256").hexdigest() == info.sha256
