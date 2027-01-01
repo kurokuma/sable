@@ -6,6 +6,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -48,8 +49,10 @@ def script() -> str:
 
 def build(out: Path) -> None:
     out.chmod(0o777)
+    # 権限を落としたrootでは、umask 077で取得したソースを読めない。Linuxでは利用者自身として動かす
+    user = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else []
     subprocess.run(
-        ["docker", "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL",
+        ["docker", "run", "--rm", "-i", "--network", "none", "--cap-drop", "ALL", *user,
          "--mount", f"type=bind,src={ROOT / 'src'},dst=/src,readonly",
          "--mount", f"type=bind,src={out},dst=/out", IMAGE, "sh", "-s"],
         input=script().encode(), check=True,
