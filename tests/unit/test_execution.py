@@ -100,19 +100,40 @@ def test_permit_withdrawn_while_waiting(lab, store, exe):
 
 
 @pytest.mark.case("EXEC-02", "L0")
-def test_only_x64_programs(lab, store, allow, exe):
+def test_only_known_forms(lab, store, allow, exe):
     c = lab()
     store.permit_execution("試験")
     at = struct.unpack_from("<I", exe, 60)[0]
-    dll = bytearray(exe)
-    dll[at + 23] |= 0x20
-    for data, why in ((allow.resolve("F00", "x86").read(), "x64"), (allow.resolve("F00", "arm64").read(), "x64"),
-                      (bytes(dll), "DLL"), (b"text" * 30, "PE"), (b"MZ" + b"\xff" * 200, "壊れて"),
+    driver, mixed = bytearray(exe), bytearray(exe)
+    driver[at + 92] = 1
+    mixed[at + 4 : at + 6] = b"\x4c\x01"  # CPUの種類とヘッダーの形式が合わない
+    for data, why in ((allow.resolve("F00", "arm64").read(), "ARM64"), (bytes(mixed), "ARM64"),
+                      (bytes(driver), "ドライバー"), (b"text" * 30, "PE"), (b"MZ" + b"\xff" * 200, "壊れて"),
                       (exe[:at + 10], "壊れて"), (b"MZ", "PE")):  # fmt: skip
         assert why in (why_not_runnable(data) or "")
         with pytest.raises(Rejected, match=why):
             c.submit_bytes("a.exe", data, execute=True)
-    assert why_not_runnable(exe) is None and not c.backend.ran
+    assert not c.backend.ran
+    for fid, arch, name in (("F00", "x86", "sample.exe"), ("F27", "x64", "sample.dll"), ("F27", "x86", "sample.dll")):
+        (job,) = c.submit_bytes("a", allow.resolve(fid, arch).read(), execute=True)
+        job = c.wait(job.job_id, 60)
+        assert (job.state, job.variant) == (JobState.complete, arch), job.reason
+        assert c.backend.ran.pop()[0] == name
+
+
+@pytest.mark.case("FMT-03", "L0")
+def test_library_is_started_by_a_chosen_function(lab, store, allow):
+    c = lab()
+    store.permit_execution("試験")
+    data = allow.resolve("F27", "x64").read()
+    (job,) = c.submit_bytes("a.dll", data, execute=True)
+    c.wait(job.job_id, 60)
+    r = store.get_report(job.job_id)
+    assert r.execution["library"] == {"host": "rundll32.exe", "export": "sable_f27_entry", "ordinal": 2}
+    assert protocol.library_flags("x86", 2) == 4 | 8 | 2 << 16 and protocol.library_flags("x64", 1) == 4 | 1 << 16
+    for bad in (0, 0x10000):
+        with pytest.raises(ValueError):
+            protocol.library_flags("x64", bad)
 
 
 @pytest.mark.case("EXEC-01", "L0")

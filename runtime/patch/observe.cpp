@@ -26,6 +26,7 @@
 
 #include "cpu.hpp"
 #include "file.hpp"
+#include "image.hpp"
 #include "object.hpp"
 #include "vm.hpp"
 
@@ -34,7 +35,10 @@ namespace {
 
 enum class What : u8 {
     Unknown, None, CreateFile, OpenFile, ReadFile, WriteFile, SetFile, DeleteFile, CreateKey, OpenKey, SetValue, QueryValue, DeleteValue,
-    DeleteKey, CreateProcess, EndProcess, Ioctl, Protect, Free
+    DeleteKey, CreateProcess, EndProcess, Ioctl, Protect, Free,
+    // on another process
+    OpenProcess, WriteOther, Allocate, AllocateEx, MapView, MapViewEx, Unmap, StartThread, QueueApc, QueueApcEx, QueueApcEx2, SetContext,
+    SetThread, Resume
 };
 
 What what_of(u32 ssn, const char* name) {
@@ -47,7 +51,12 @@ What what_of(u32 ssn, const char* name) {
         {"NtOpenKey", What::OpenKey}, {"NtOpenKeyEx", What::OpenKey}, {"NtSetValueKey", What::SetValue},
         {"NtQueryValueKey", What::QueryValue}, {"NtDeleteValueKey", What::DeleteValue}, {"NtDeleteKey", What::DeleteKey},
         {"NtCreateUserProcess", What::CreateProcess}, {"NtTerminateProcess", What::EndProcess}, {"NtDeviceIoControlFile", What::Ioctl},
-        {"NtProtectVirtualMemory", What::Protect}, {"NtFreeVirtualMemory", What::Free}};
+        {"NtProtectVirtualMemory", What::Protect}, {"NtFreeVirtualMemory", What::Free},
+        {"NtOpenProcess", What::OpenProcess}, {"NtWriteVirtualMemory", What::WriteOther}, {"NtAllocateVirtualMemory", What::Allocate},
+        {"NtAllocateVirtualMemoryEx", What::AllocateEx}, {"NtMapViewOfSection", What::MapView}, {"NtMapViewOfSectionEx", What::MapViewEx},
+        {"NtUnmapViewOfSection", What::Unmap}, {"NtUnmapViewOfSectionEx", What::Unmap}, {"NtCreateThreadEx", What::StartThread},
+        {"NtQueueApcThread", What::QueueApc}, {"NtQueueApcThreadEx", What::QueueApcEx}, {"NtQueueApcThreadEx2", What::QueueApcEx2},
+        {"NtSetContextThread", What::SetContext}, {"NtSetInformationThread", What::SetThread}, {"NtResumeThread", What::Resume}};
     w = What::None;
     for (auto& [n, k] : kNames)
         if (name && n == name) w = k;
@@ -95,15 +104,27 @@ int output() {
     return fd;
 }
 
+// Whose the handle is, of a process or a thread, when that is not this process; otherwise 0.
+u64 another(u64 handle) {
+    if (handle >= ~5ull) return 0;  // the current process, thread and their tokens
+    auto o = handles().get(handle);
+    u64 pid = 0;
+    if (o && o->type == ObjType::Process) pid = static_cast<Process&>(*o).pid;
+    if (o && o->type == ObjType::Thread)
+        if (const auto& p = static_cast<Thread&>(*o).remote) pid = p->pid;
+    return pid == process().pid ? 0 : pid;
+}
+
 // What the program has in its own memory: pages that are not empty, of its own image and of what it allocated. An entry without a size
-// is the last one; its flag says whether that is all. Of the others it says when they were taken.
+// is the last one; its flag says whether that is all. Of the others it says when they were taken. What was written to another process
+// has the address there, and that process as its type.
 struct Piece {
     u64 address, allocation, at;
     u32 size, protect, type, flag;
 };
 static_assert(sizeof(Piece) == 40);
 
-enum Why : u32 { kAtExit = 0, kMadeExecutable = 1, kFreed = 2, kStopped = 3 };
+enum Why : u32 { kAtExit = 0, kMadeExecutable = 1, kFreed = 2, kStopped = 3, kGiven = 4 };
 constexpr u32 kWritable = 0xCC, kExecutable = 0xF0, kPrivate = 0x20000, kImage = 0x1000000;
 
 // One file for each process. Only of itself, and only so much: what it does on its way has an allowance of its own, so that it cannot
@@ -128,7 +149,7 @@ public:
                 const bool run = m.Protect & kExecutable, image = m.Type == kImage;
                 if (m.State != 0x1000 || m.Protect & 0x100 || (m.Protect & 0xFF) == 1) continue;
                 if (!(m.Protect & kWritable) && !(run && (!image || changed))) continue;
-                if (image ? pass != 0 || !own(a) : m.Type != kPrivate || pass != (run ? 1 : 2)) continue;
+                if (image ? pass != 0 || !brought(a) : m.Type != kPrivate || pass != (run ? 1 : 2)) continue;
                 if (!pages(m.BaseAddress, m.BaseAddress + m.RegionSize, m, why, left)) whole_ = false;
             }
         const Piece end{0, 0, now(), 0, 0, 0, whole_ && good_};
@@ -150,14 +171,41 @@ public:
         const u64 allocation = start, end = size ? start + size : as.limit();
         for (u64 a = start & ~0xFFFull; a < end && as.query(a, m) && m.RegionSize; a = m.BaseAddress + m.RegionSize) {
             if (!size && m.AllocationBase != allocation) break;
-            if (m.State != 0x1000 || m.Protect & 0x100 || !(m.Protect & (why == kFreed ? kExecutable : kWritable))) continue;
-            if (m.Type != kPrivate && !(m.Type == kImage && own(a))) continue;
+            if (m.State != 0x1000 || m.Protect & 0x100 || !(m.Protect & wanted(why, m.Type == kImage))) continue;
+            if (m.Type != kPrivate && !(m.Type == kImage && (why == kFreed ? brought(a) : own(a)))) continue;
             if (!open()) return;
             if (!pages(a, std::min(m.BaseAddress + m.RegionSize, end), m, why, code_left_)) whole_ = false;
         }
     }
 
+    // What it writes to another process.
+    void given(u64 pid, u64 to, u64 from, u64 size) {
+        std::lock_guard lk(mu_);
+        if (ended_ || size < kPreview || !open()) return;
+        std::string body(std::min<u64>(size, given_left_), 0);
+        const iovec mine{body.data(), body.size()}, there{reinterpret_cast<void*>(from), body.size()};
+        const ssize_t n = body.empty() ? 0 : process_vm_readv(getpid(), &mine, 1, &there, 1, 0);
+        if (n < static_cast<ssize_t>(size)) whole_ = false;
+        if (n <= 0) return;
+        const Piece p{to, 0, now(), static_cast<u32>(n), 0, static_cast<u32>(pid), kGiven};
+        given_left_ -= static_cast<u32>(n);
+        good_ = good_ && ::write(file_, &p, sizeof p) == sizeof p && ::write(file_, body.data(), static_cast<size_t>(n)) == n;
+    }
+
 private:
+    static u32 wanted(Why why, bool image) { return why == kFreed ? kExecutable | (image ? kWritable : 0) : kWritable; }
+    // An image that is not a part of Windows: a library that is being looked at, or one that came with the program.
+    bool brought(u64 at) {
+        static constexpr std::u16string_view kWindows = u"\\??\\c:\\windows\\";
+        auto s = AddressSpace::get().section_at(at);
+        if (!s || s->nt_path.size() < 4 || s->nt_path.compare(0, 4, u"\\??\\")) return false;
+        bool windows = s->nt_path.size() > kWindows.size();
+        for (size_t i = 0; windows && i < kWindows.size(); ++i) {
+            const char16_t ch = s->nt_path[i];
+            windows = (ch >= u'A' && ch <= u'Z' ? ch + 32 : ch) == kWindows[i];
+        }
+        return !windows || s->nt_path == process().image_path;
+    }
     bool own(u64 at) {
         auto s = AddressSpace::get().section_at(at);
         return s && s->nt_path == process().image_path;
@@ -213,7 +261,7 @@ private:
     std::mutex mu_;
     std::map<u64, u64> seen_;
     int file_ = -1;
-    u32 code_left_ = 1u << 20;
+    u32 code_left_ = 1u << 20, given_left_ = 1u << 20;
     bool tried_ = false, ended_ = false, good_ = true, whole_ = true;
 };
 
@@ -321,6 +369,11 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
     auto o = std::make_unique<Observed>();
     o->what = what, o->name = name, o->began = now();
     bool keep = true;
+    auto other = [&](u64 handle) {
+        const u64 pid = another(handle);
+        if (pid) o->number("process", pid);
+        return pid != 0;
+    };
     switch (what) {
         case What::CreateFile:
         case What::OpenFile:
@@ -411,32 +464,101 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
                    (o->op <= 1 || (o->op >= 5 && o->op <= 8) || o->op == 49 || o->op == 51 || o->op == 52);
             if (!keep) break;
             o->iosb = c.arg(4);
+            // What a 32-bit program passes here has its own layout: pointers and handles of four bytes.
+            auto word = [](u64 at, u32 off, u32 off32) -> u64 { return g_wow ? *gp<u32>(at + off32) : *gp<u64>(at + off); };
+            auto dword = [](u64 at, u32 off, u32 off32) { return *gp<u32>(at + (g_wow ? off32 : off)); };
+            auto room = [&](u32 need, u32 need32) { return size >= (g_wow ? need32 : need); };
             u64 socket = c.arg(0);
-            if (o->op == 1 && size >= 24 && *gp<u64>(in + 16)) socket = *gp<u64>(in + 16);  // asked through the helper device
+            if (o->op == 1 && room(24, 12) && word(in, 16, 8)) socket = word(in, 16, 8);  // asked through the helper device
             o->number("socket", socket);
             o->number("op", o->op);
+            const u32 after = g_wow ? 12 : 24;
             if (o->op == 0 && size > 4) o->text("address", address(in + 4, size - 4));
-            if (o->op == 1 && size > 24) o->text("address", address(in + 24, size - 24));
-            if (o->op == 49 && size > 4) o->text("address", address(in + 4, size - 4));
-            if (o->op >= 5 && o->op != 49 && size >= 16) {  // {WSABUF*, count, ...}, a WSABUF is {ULONG length; char*}
-                const u64 buffers = *gp<u64>(in);
-                const u32 count = std::min<u32>(*gp<u32>(in + 8), 64);
-                for (u32 i = 0; buffers && i < count; ++i) o->length += *gp<u32>(buffers + i * 16);
-                if (buffers && count) o->data = *gp<u64>(buffers + 8), o->kind = *gp<u32>(buffers);
+            if (o->op == 1 && size > after) o->text("address", address(in + after, size - after));
+            if (o->op == 49 && size >= 20) {  // at 4, or packed at 2, or within a TRANSPORT_ADDRESS at 10
+                auto family = [&](u32 at) { return size >= at + 16 && (*gp<u16>(in + at) == 2 || *gp<u16>(in + at) == 23); };
+                const u32 at = family(2) ? 2 : !family(4) && *gp<u32>(in + 4) == 1 && family(10) ? 10 : 4;
+                o->text("address", address(in + at, size - at));
+            }
+            if (o->op >= 5 && o->op != 49 && room(16, 12)) {  // {WSABUF*, count, ...}, a WSABUF is {ULONG length; char*}
+                const u64 buffers = word(in, 0, 0);
+                const u32 count = std::min<u32>(dword(in, 8, 4), 64);
+                for (u32 i = 0; buffers && i < count; ++i) o->length += *gp<u32>(buffers + i * (g_wow ? 8 : 16));
+                if (buffers && count) o->data = word(buffers, 8, 4), o->kind = *gp<u32>(buffers);
                 o->number("size", o->length);
                 if (o->op == 7 || o->op == 8 || o->op == 52) o->text("data", bytes(o->data, o->kind));
-                if (o->op == 8 && size >= 104) o->text("address", address(*gp<u64>(in + 96), *gp<u32>(in + 88)));
-                if (o->op == 52 && size >= 56 && *gp<u64>(in + 24)) o->text("address", address(*gp<u64>(in + 24), *gp<u32>(in + 32)));
+                if (o->op == 8 && room(104, 56)) o->text("address", address(word(in, 96, 52), dword(in, 88, 48)));
+                if (o->op == 52 && room(56, 32) && word(in, 24, 16)) o->text("address", address(word(in, 24, 16), dword(in, 32, 20)));
             }
             break;
         }
         case What::Protect:
         case What::Free:
+            if (what == What::Protect && other(c.arg(0))) {
+                o->number("protect", c.arg32(3));
+                if (c.arg(1)) o->text("address", hex(*gp<u64>(c.arg(1))));
+                if (c.arg(2)) o->number("size", *gp<u64>(c.arg(2)));
+                break;
+            }
             keep = false;  // not a line of its own: what matters is what was there
             if (c.arg(0) != ~0ull || !c.arg(1) || !c.arg(2)) break;
             if (what == What::Free) Memory::get().code(*gp<u64>(c.arg(1)), *gp<u64>(c.arg(2)), kFreed);
             else if (c.arg32(3) & kExecutable) Memory::get().code(*gp<u64>(c.arg(1)), *gp<u64>(c.arg(2)), kMadeExecutable);
             break;
+        case What::OpenProcess: {
+            const u64 pid = c.arg(3) ? *gp<u64>(c.arg(3)) : 0;
+            keep = pid && pid != process().pid;
+            o->number("process", pid);
+            o->number("access", c.arg32(1));
+            break;
+        }
+        case What::WriteOther:
+            if (!(keep = other(c.arg(0)))) break;
+            o->text("address", hex(c.arg(1)));
+            o->number("size", c.arg(3));
+            o->text("data", bytes(c.arg(2), c.arg(3)));
+            Memory::get().given(another(c.arg(0)), c.arg(1), c.arg(2), c.arg(3));
+            break;
+        case What::Allocate:
+        case What::AllocateEx: {
+            const bool ex = what == What::AllocateEx;
+            if (!(keep = other(c.arg(0)))) break;
+            o->out = c.arg(1);
+            if (const u64 size = c.arg(ex ? 2 : 3)) o->number("size", *gp<u64>(size));
+            o->number("protect", c.arg32(ex ? 4 : 5));
+            break;
+        }
+        case What::MapView:
+        case What::MapViewEx:
+            if (!(keep = other(c.arg(1)))) break;
+            o->out = c.arg(2);
+            o->number("protect", c.arg32(what == What::MapView ? 9 : 6));
+            break;
+        case What::Unmap:
+            if ((keep = other(c.arg(0)))) o->text("address", hex(c.arg(1)));
+            else if (c.arg(0) == ~0ull) Memory::get().code(c.arg(1), 0, kFreed);  // a library that goes
+            break;
+        case What::StartThread:
+            if (!(keep = other(c.arg(3)))) break;
+            o->text("start", hex(c.arg(4)));
+            o->number("suspended", c.arg32(6) & 1);
+            break;
+        case What::QueueApc:
+        case What::QueueApcEx:
+        case What::QueueApcEx2:
+            if ((keep = other(c.arg(0)))) o->text("start", hex(c.arg(what == What::QueueApc ? 1 : what == What::QueueApcEx ? 2 : 3)));
+            break;
+        case What::SetContext:  // where it goes on, and what it is told to start with (RCX)
+            if (!(keep = other(c.arg(0))) || !c.arg(1)) break;
+            o->text("start", hex(*gp<u64>(c.arg(1) + 0xF8)));
+            o->text("entry", hex(*gp<u64>(c.arg(1) + 0x80)));
+            break;
+        case What::SetThread:  // ThreadWow64Context: the same for a 32-bit program (EIP, EAX)
+            if (!(keep = c.arg32(1) == 0x1D && other(c.arg(0))) || !c.arg(2)) break;
+            o->text("start", hex(*gp<u32>(c.arg(2) + 0xB8)));
+            o->text("entry", hex(*gp<u32>(c.arg(2) + 0xB0)));
+            break;
+        case What::Resume: keep = other(c.arg(0)); break;
         default: keep = false;
     }
     if (std::exchange(c.th->bad_pointer, bad_before)) o->unreadable = true;
@@ -478,6 +600,12 @@ void Observation::done(u32 status) {
             break;
         case What::CreateProcess:
             if (good && o.out) o.number("child", *gp<u64>(o.out));
+            break;
+        case What::Allocate:
+        case What::AllocateEx:
+        case What::MapView:
+        case What::MapViewEx:
+            if (good && o.out) o.text("address", hex(*gp<u64>(o.out)));
             break;
         default: break;
     }

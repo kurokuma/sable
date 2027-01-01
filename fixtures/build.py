@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 IMAGE = "mstorsjo/llvm-mingw@sha256:2fc94d9f1dcaec79bbbaf90b382be558f5577a9d89b6317bc49082301b41c3d0"
 ARCHES = {"x64": ("x86_64", 0x8664), "x86": ("i686", 0x14C), "arm64": ("aarch64", 0xAA64)}
 LIBS = {"F05": ["-ladvapi32"], "F07": ["-lws2_32"], "F25": ["-lws2_32"], "F15": ["-luser32", "-lgdi32"]}
+LIBRARIES = {"F27"}
 FLAGS = [
     "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector", "-ffile-prefix-map=/src=.",
     "-nostdlib", "-Wl,--no-insert-timestamp", "-Wl,--subsystem,console",
@@ -39,10 +40,13 @@ def script() -> str:
                 res = f"/tmp/{fid}.{arch}.o"
                 lines.append(f"(cd {folder.name} && {triple}-w64-mingw32-windres resource.rc -o {res})")
                 extra.insert(0, res)
+            kind = "dll" if fid in LIBRARIES else "exe"
             entry = "-Wl,-e," + ("_entry" if arch == "x86" else "entry")
+            if kind == "dll":
+                entry = "-shared -Wl,-e," + ("_DllMain@12" if arch == "x86" else "DllMain")
             lines.append(
                 f"{triple}-w64-mingw32-clang {' '.join(FLAGS)} {entry} {folder.name}/main.c"
-                f" -o /out/{fid}.{arch}.exe {' '.join(extra)} -lkernel32"
+                f" -o /out/{fid}.{arch}.{kind} {' '.join(extra)} -lkernel32"
             )
     return "\n".join(lines)
 

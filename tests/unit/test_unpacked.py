@@ -129,3 +129,38 @@ def test_message_sends_count_as_network_use():
         (1, "NtDeviceIoControlFile", 8, {"s": "00000000", "op": 52, "socket": 4, "address": "198.51.100.1:9"}),
     )
     assert got["events"][1]["parameters"]["operation"] == "send_to" and not got["malformed"]
+
+
+@pytest.mark.case("INJ-01", "L1")
+def test_what_was_written_to_another_process_is_put_together():
+    def given(address, body, target):
+        return memory.PIECE.pack(address, 0, 5, len(body), 0, target, memory.GIVEN) + body
+
+    head, tail = b"MZ" + b"h" * 1022, b"t" * 100
+    data = memory.HEAD.pack(memory.MAGIC, 1, 8)
+    data += given(0x401000, tail, 12) + given(0x400000, head, 12) + given(0x400000, b"other" * 20, 16)
+    data += memory.PIECE.pack(0, 0, 9, 0, 0, 0, 1)
+    found = memory.run(data, [])
+    assert found["complete"] and [p["target"] for p in found["pieces"]] == [12, 12, 16]
+    ((address, when, body),) = memory.programs(data, found["pieces"])
+    assert (address, when) == (0x400000, "injected:12") and body == head + bytes(0x1000 - len(head)) + tail
+
+
+@pytest.mark.case("INJ-01", "L1")
+def test_service_that_was_written_to_is_shown():
+    got = calls(
+        (0, "ProcessStart", 8, {"path": "\\??\\C:\\sable\\sample.exe"}),
+        (0, "ProcessStart", 16, {"path": W + "svchost.exe"}),
+        (
+            1,
+            "NtWriteVirtualMemory",
+            8,
+            {"s": "00000000", "process": 16, "address": "0x10000", "size": 99, "data": "4d5a"},
+        ),
+        (2, "NtCreateThreadEx", 8, {"s": "c00000bb", "process": 16, "start": "0x10000"}),
+        (1, "NtOpenKey", 16, {"s": "00000000", "path": "a"}),
+    )
+    assert got["background"] == {"processes": [], "events_not_shown": 0} and not got["malformed"]
+    write, start = got["events"][2:4]
+    assert write["parameters"]["operation"] == "write_process" and write["parameters"]["process"] == 16
+    assert (start["parameters"]["operation"], start["outcome"]) == ("start_thread_in_process", "failed")

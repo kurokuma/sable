@@ -217,6 +217,8 @@ class Controller:
         companions: list[Resolved] = []
         if job.profile.dynamic:
             companions = self._admit_dynamic(job, sample, limits)
+            if sample.library:
+                sample = self._choose_entry(job, sample)
         check_cancel()
         to(jid, JobState.queued)
         execution: ExecutionResult | None = None
@@ -277,6 +279,17 @@ class Controller:
         digest = self.store.save_report(report)
         self.store.audit("report", jid, sha256=digest)
         to(jid, final, reason)
+
+    def _choose_entry(self, job: Job, sample: Resolved | Uploaded) -> Resolved | Uploaded:
+        """DLLのどの関数を呼ぶか。なければ1番とし、読み込まれた時の処理だけを見る。"""
+        o = analyze("pe", sample.read())
+        entry = o.status == "ok" and o.result["pe"]["library_entry"]
+        self.store.audit("library_entry", job.job_id, entry=entry or None)
+        ordinal = entry["ordinal"] if entry else 1
+        if isinstance(sample, Resolved):
+            return sample.model_copy(update={"ordinal": ordinal})
+        sample.ordinal = ordinal
+        return sample
 
     def _admit_dynamic(self, job: Job, sample: Resolved | Uploaded, limits: Limits) -> list[Resolved]:
         reasons: list[str] = []
@@ -353,6 +366,11 @@ class Controller:
         )  # fmt: skip
         if execution:
             self._add_execution(report, jid, execution)
+            if sample.library:
+                entry = (found.static.get("pe") or {}).get("library_entry")
+                assert report.execution is not None
+                report.execution["library"] = {"host": "rundll32.exe", "export": entry and entry["name"],
+                                               "ordinal": sample.ordinal}  # fmt: skip
         else:
             report.coverage["execution"] = "not_executed"
         refs = {r for m in report.matches for r in m.evidence_refs}

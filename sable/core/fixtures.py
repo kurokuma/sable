@@ -131,9 +131,16 @@ class Resolved(Model):
     def profiles(self) -> list[Profile]:
         return self.fixture.profiles
 
+    ordinal: int = 1
+    """DLLのとき、rundll32に呼ばせる関数の番号。"""
+
+    @property
+    def library(self) -> bool:
+        return self.path.suffix == ".dll"
+
     @property
     def guest_name(self) -> str:
-        return f"{self.fixture.fixture_id}.exe"
+        return f"{self.fixture.fixture_id}{self.path.suffix}"
 
     @property
     def points(self) -> Sequence[str]:
@@ -158,7 +165,8 @@ class Uploaded:
     execute は、利用者がこの一件の実行を求めたこと。これだけでは実行せず、機器の承認を Controller が別に確かめる。
     """
 
-    kind, guest_name = "upload", "sample.exe"
+    kind = "upload"
+    ordinal = 1
     network: Network = "simulated"
     points: Sequence[str] = ()
 
@@ -171,7 +179,9 @@ class Uploaded:
         execute: bool = False,
     ) -> None:
         self.execute = execute
-        self.variant = "x64" if execute else "file"
+        self.library = bool(execute and is_library(data))
+        self.guest_name = "sample.dll" if self.library else "sample.exe"
+        self.variant = machine(data) or "file" if execute else "file"
         self.profiles = [Profile.static, Profile.standard] if execute else [Profile.static]
         self.limits = Limits(max_artifacts=64)
         self.name, self.source, self.origin = name[:512], source, origin[:4096]
@@ -182,18 +192,35 @@ class Uploaded:
         return self._data
 
 
+def _headers(data: bytes) -> bytes:
+    """PEヘッダーの先頭。署名がなければ空。"""
+    at = int.from_bytes(data[60:64], "little")
+    head = data[at : at + 94]
+    return head if data[:2] == b"MZ" and len(head) == 94 and head[:4] == b"PE\0\0" else b""
+
+
+def machine(data: bytes) -> Literal["x64", "x86"] | None:
+    """実行できる種類。CPUの種類と、PE32+かPE32かが合うものだけ。"""
+    head = _headers(data)
+    if head[4:6] == b"\x64\x86" and head[24:26] == b"\x0b\x02":
+        return "x64"
+    return "x86" if head[4:6] == b"\x4c\x01" and head[24:26] == b"\x0b\x01" else None
+
+
+def is_library(data: bytes) -> bool:
+    return bool(int.from_bytes(_headers(data)[22:24], "little") & 0x2000)
+
+
 def why_not_runnable(data: bytes) -> str | None:
     """VMで実行できる形か。動くことの保証ではなく、明らかに動かないものを先に断る。"""
     if data[:2] != b"MZ" or len(data) < 64:
         return "Windowsの実行ファイル（PE）ではない"
-    at = int.from_bytes(data[60:64], "little")
-    head = data[at : at + 26]
-    if len(head) < 26 or head[:4] != b"PE\0\0":
+    if not (head := _headers(data)):
         return "PEヘッダーが壊れている"
-    if int.from_bytes(head[4:6], "little") != 0x8664 or head[24:26] != b"\x0b\x02":
-        return "x64版ではない。32bit版とARM64版の実行には対応していない"
-    if int.from_bytes(head[22:24], "little") & 0x2000:
-        return "DLLの実行には対応していない"
+    if not machine(data):
+        return "x64版でもx86版でもない。ARM64版などの実行には対応していない"
+    if int.from_bytes(head[92:94], "little") == 1:  # IMAGE_SUBSYSTEM_NATIVE
+        return "ドライバーなど、Windowsの内部で動くプログラムの実行には対応していない"
     return None
 
 

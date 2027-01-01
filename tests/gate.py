@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """results/*.json を検証仕様の必須ケースと突き合わせる。未実施は合格に数えない。
 
-使い方: python tests/gate.py P0|P1|P2|P3|P4|P5|P6|P7|P8|P9|ISO|CAPE|EXEC|UNP [results]   全て合格なら終了コード0
+使い方: python tests/gate.py P0|P1|P2|P3|P4|P5|P6|P7|P8|P9|ISO|CAPE|EXEC|UNP|INJ|FMT [results]   全て合格なら終了コード0
 """
 
 import json
@@ -28,6 +28,8 @@ CASES = {
     "CAPE": {f"CAPE-0{n}": "L1" for n in range(1, 6)} | {"CAPE-06": "L0"},
     "EXEC": {"EXEC-01": "L0", "EXEC-02": "L0", "EXEC-03": "L0", "EXEC-04": "L1", "EXEC-05": "L2", "EXEC-06": "L2"},
     "UNP": {"UNP-01": "L2", "UNP-02": "L2", "UNP-03": "L2", "UNP-04": "L1", "UNP-05": "L1"},
+    "INJ": {"INJ-01": "L1", "INJ-02": "L2"},
+    "FMT": {"FMT-01": "L2", "FMT-02": "L2", "FMT-03": "L0"},
     "P9": {"T90-01": "L3", "T90-02": "L3", "T90-03": "L5", "T90-04": "L0"},
 }  # fmt: skip
 

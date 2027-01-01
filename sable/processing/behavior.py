@@ -27,15 +27,32 @@ CALLS = {
     "NtSetValueKey": ("registry", "set_value"), "NtQueryValueKey": ("registry", "query_value"),
     "NtDeleteValueKey": ("registry", "delete_value"), "NtDeleteKey": ("registry", "delete_key"),
     "NtDeviceIoControlFile": ("network", "ioctl"),
+    "NtOpenProcess": ("process", "open_process"), "NtWriteVirtualMemory": ("process", "write_process"),
+    "NtAllocateVirtualMemory": ("process", "allocate_in_process"),
+    "NtAllocateVirtualMemoryEx": ("process", "allocate_in_process"),
+    "NtProtectVirtualMemory": ("process", "protect_in_process"),
+    "NtMapViewOfSection": ("process", "map_into_process"), "NtMapViewOfSectionEx": ("process", "map_into_process"),
+    "NtUnmapViewOfSection": ("process", "unmap_in_process"), "NtUnmapViewOfSectionEx": ("process", "unmap_in_process"),
+    "NtCreateThreadEx": ("process", "start_thread_in_process"),
+    "NtQueueApcThread": ("process", "queue_apc_in_process"), "NtQueueApcThreadEx": ("process", "queue_apc_in_process"),
+    "NtQueueApcThreadEx2": ("process", "queue_apc_in_process"),
+    "NtSetContextThread": ("process", "set_context_in_process"),
+    "NtSetInformationThread": ("process", "set_context_in_process"),
+    "NtResumeThread": ("process", "resume_process"),
     "DebugPointSet": ("debug", "set_point"), "DebugPoint": ("debug", "point"),
 }  # fmt: skip
 NOT_SYSCALLS = frozenset({"ProcessStart", "DebugPointSet", "DebugPoint"})
 """システムコールではなく、ランタイムが自分で残す記録。"""
+PUTS = frozenset({"write_process", "map_into_process"})
+RUNS = frozenset({"start_thread_in_process", "queue_apc_in_process", "set_context_in_process"})
+"""ほかのプロセスの中に内容を置く操作と、そこで動かす操作。"""
 AFD = {0: "bind", 1: "connect", 5: "receive", 6: "receive_from", 7: "send", 8: "send_to", 49: "connect",
        51: "receive_from", 52: "send_to"}  # fmt: skip
 OPENED = {0: "supersede", 1: "open", 2: "create", 3: "overwrite"}  # IO_STATUS_BLOCK.Information
-STRINGS = ("path", "value", "command", "target", "address", "point", "caller", "arg1", "arg2", "arg3", "arg4")
-NUMBERS = ("size", "moved", "socket", "type", "child", "code", "access", "end", "limited")
+STRINGS = ("path", "value", "command", "target", "address", "point", "caller", "arg1", "arg2", "arg3", "arg4",
+           "start", "entry")  # fmt: skip
+NUMBERS = ("size", "moved", "socket", "type", "child", "code", "access", "end", "limited", "process", "protect",
+           "suspended")  # fmt: skip
 
 
 def read_paths() -> list[Path]:
@@ -104,7 +121,8 @@ def _image(e: dict[str, Any]) -> str:
 def background(events: list[dict[str, Any]]) -> set[int]:
     """検体が起動したのではない、Windows付属のプロセス。名前解決などをきっかけに、実行部品がサービスとして起動する。
 
-    検体から起動をたどれるもの、Windowsのフォルダーの外にあるもの、検体が書き換えたファイルから始まったものは含めない。
+    検体から起動をたどれるもの、Windowsのフォルダーの外にあるもの、検体が書き換えたファイルから始まったもの、
+    検体に内容を置かれたものは含めない。
     """
     starts = {e["pid"]: _image(e) for e in reversed(events) if e["call"] == "ProcessStart"}
     first = next((e["pid"] for e in events if e["call"] == "ProcessStart"), None)
@@ -112,6 +130,8 @@ def background(events: list[dict[str, Any]]) -> set[int]:
     for e in events:
         if e["call"] == "NtCreateUserProcess" and "child" in e["parameters"]:
             children.setdefault(e["pid"], set()).add(e["parameters"]["child"])
+        elif e["parameters"]["operation"] in PUTS | RUNS and "process" in e["parameters"]:
+            children.setdefault(e["pid"], set()).add(e["parameters"]["process"])
     written = {(e["pid"], _image(e)) for e in events
                if e["category"] == "file" and e["parameters"]["operation"] == "write"}  # fmt: skip
     mine: set[int] = set()

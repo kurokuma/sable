@@ -488,7 +488,8 @@ def memory_dump(
                 job_id=job_id, seq=0, monotonic_ns=p["ns"], timestamp_utc=guest_time(x, p["ns"]), origin=Origin.runner,
                 category="memory", action="memory_kept", outcome="success", subject=Subject(process_id=found["pid"]),
                 parameters={"operation": "keep", "address": f"0x{p['address']:x}", "size": p["size"],
-                            "protect": p["protect"], "image": p["image"], "when": p["when"]},
+                            "protect": p["protect"], "image": p["image"], "when": p["when"]}
+                | ({"process": p["target"]} if "target" in p else {}),
                 evidence_refs=[ref], observed_or_inferred=Basis.observed, backend="sable-runtime", coverage=level,
             ))  # fmt: skip
     before = len(r.configs)
@@ -557,7 +558,9 @@ def memories(job_id: str, x: ExecutionResult, r: Result) -> None:
     r.coverage["memory"] = {
         "method": "process_exit_snapshot", "count": len(r.memory), "missing_processes": len(missing),
         "complete": bool(started) and complete and not missing and x.clock_end is not None,
-        "scope": "空でない自分の領域。終了時と時間切れの時、書いた内容を実行可能に変える時、実行可能な領域を解放する時",
+        "scope": "空でない自分の領域。終了時と時間切れの時、書いた内容を実行可能に変える時、"
+                 "実行可能な領域を解放する時、"
+                 "ほかのプロセスへ書く時",
     }  # fmt: skip
     r.events.sort(key=lambda e: e.monotonic_ns or 0)
     r.iocs = merge_iocs(r.iocs)

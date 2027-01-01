@@ -23,7 +23,7 @@ ARCHIVE_SHA256 = {
     "arm64": "ac17386b69286150810ba31409add62defe16c492defdce6eaba96eb101d3a04",
 }
 # runtime/patch の内容。変更したら tests/unit/test_runtime_patch.py が正しい値を示す
-OBSERVER_SHA256 = "adfb136c9cf287517de5ea8d21e7d4e480baf5cf882807052d8164c863df26ba"
+OBSERVER_SHA256 = "e8a357c7f564f2ddf554951cbe3b6e0817aa861e70dbd3ca5f390a3e8f27fd29"
 RESERVE = 512 << 20
 
 
@@ -43,13 +43,13 @@ class PocketNT:
             image = None
         return Capabilities(
             backend="pocketnt", backend_version=f"{VERSION} ({COMMIT[:12]})", guest_image_id=image,
-            platform=f"{platform.system()} {platform.machine()}", architectures=[] if blocked else ["x64"],
+            platform=f"{platform.system()} {platform.machine()}", architectures=[] if blocked else ["x64", "x86"],
             process=state, file=state, registry=state, network=state, screenshot=state, memory_read=state,
             nt_events=Availability.unsupported if blocked else Availability.partial,
             debugger_observation=Availability.unsupported if blocked else Availability.partial,
             limitations=[*blocked, "NTイベントは主要なファイル・レジストリ・プロセス・通信の呼出しだけを記録する",
                          "Win32 APIの呼出しは観測しない",
-                         "メモリは、自分で終了したプロセスの、終了時に書込み可能な自分の領域だけを保存する",
+                         "プロセスインジェクションは試みを記録するが、ほかのプロセスでのスレッドの開始は実行部品が対応していない",
                          "デバッガ観測は、diagnosticで、登録済みfixtureの決まった公開関数に着いたことを読み取るだけ。"
                          "命令トレースと、Prism（macOS ARM64）経由の観測には対応しない"],
         )  # fmt: skip
@@ -83,8 +83,10 @@ class PocketNT:
 
     def preflight(self, sample: Resolved | Uploaded, limits: Limits) -> list[str]:
         bad = self._blocked()
-        if sample.variant != "x64":
+        if sample.variant not in ("x64", "x86"):
             bad.append(f"{sample.variant}版の実行は未対応")
+        if sample.library and not 1 <= sample.ordinal <= 0xFFFF:
+            bad.append("DLLの、呼び出す関数の番号が範囲外")
         if shutil.disk_usage(self.runtime).free < (limits.scratch_mib << 20) + RESERVE:
             bad.append("空き容量が不足している")
         return bad
@@ -100,7 +102,11 @@ class PocketNT:
         ]
         if not set(points) <= set(sample.points):
             raise ImageError("fixtureに登録されていない観測点")
+        if points and sample.variant != "x64":
+            raise ImageError("デバッガ観測はx64版だけ")
         flags |= protocol.point_flags(points)
+        if sample.library:
+            flags |= protocol.library_flags(sample.variant, sample.ordinal)
         fixture, scratch = job / "fixture.img", job / "scratch.img"
         fixture.write_bytes(protocol.fixture_disk(files, limits.wall_timeout_seconds, flags=flags))
         with scratch.open("wb") as f:

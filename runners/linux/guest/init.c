@@ -515,8 +515,12 @@ static void prepare_root(void) {
 static const char *const POINTS[] = {"sable_point_begin", "sable_point_value", "sable_point_end"};
 enum { POINT_COUNT = sizeof POINTS / sizeof *POINTS, POINT_SHIFT = 8 };
 
-static void program(const char *name, int out, int err, unsigned processes, uint32_t points) {
-    char path[64], places[256] = "POCKETNT_BREAK=";
+// 検体がDLLなら、Windows付属のrundll32に読み込ませ、番号で指定した関数を呼ばせる。protocol.py と一致させる。
+enum { LIBRARY = 4, WIN32 = 8, ORDINAL_SHIFT = 16 };
+
+static void program(const char *name, int out, int err, unsigned processes, uint32_t flags) {
+    const uint32_t points = flags >> POINT_SHIFT & ((1u << POINT_COUNT) - 1);
+    char library[80], path[64], places[256] = "POCKETNT_BREAK=";
     struct rlimit p = {processes, processes}, none = {0, 0};
     char *env[] = {"HOME=/tmp", "TMPDIR=/tmp", "PATH=/", "POCKETNT_NTTRACE=all", "POCKETNT_LOGTIME=1",
                    "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory", "SABLE_STOP=/out/stop",
@@ -528,7 +532,12 @@ static void program(const char *name, int out, int err, unsigned processes, uint
         snprintf(places + used, sizeof places - used, "%s%s+%s", places[used - 1] == '=' ? "" : ",", name, POINTS[i]);
         for (char *c = places + used; *c && *c != '+'; ++c) *c = (char)tolower((unsigned char)*c);
     }
-    char *argv[] = {"/sable-runtime", "--root", "/rootfs", "--log", "/out/trace.log", "-v", path, NULL};
+    char *argv[] = {"/sable-runtime", "--root", "/rootfs", "--log", "/out/trace.log", "-v", path, NULL, NULL};
+    if (flags & LIBRARY) {
+        snprintf(library, sizeof library, "%s,#%u", path, flags >> ORDINAL_SHIFT);
+        snprintf(path, sizeof path, "C:\\Windows\\%s\\rundll32.exe", flags & WIN32 ? "SysWOW64" : "System32");
+        argv[7] = library;
+    }
     int null = open("/vm/dev/null", O_RDONLY);
     setsid();
     dup2(null, 0), dup2(out, 1), dup2(err, 2);
@@ -744,7 +753,8 @@ int main(void) {
     }
 
     need(head.count > 0, "no program");
-    need(!(head.flags & ~3u & 0xff) && (head.flags & 3) != 3 && !(head.flags >> POINT_SHIFT >> POINT_COUNT), "flags");
+    need(!(head.flags & 0xf0) && (head.flags & 3) != 3 && !((head.flags & 0xffff) >> POINT_SHIFT >> POINT_COUNT) &&
+             !(head.flags & LIBRARY) == !(head.flags >> ORDINAL_SHIFT), "flags");
     prepare_root();
     for (uint32_t i = 0; i < head.count; ++i) {
         files[i].name[31] = 0;
@@ -764,7 +774,7 @@ int main(void) {
     int64_t deadline = now_ms() + head.seconds * 1000ll;
     pid_t pid = fork();
     need(pid >= 0, "fork");
-    if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags >> POINT_SHIFT);
+    if (!pid) program(files[0].name, out[1], err[1], 1024, head.flags);
     close(out[1]), close(err[1]);
     int left = 1;
     while (left && now_ms() < deadline) {

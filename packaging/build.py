@@ -65,7 +65,7 @@ def sbom(version: str, files: dict[str, bytes]) -> bytes:
                   "licenses": [{"license": {"id": "GPL-3.0-only"}}],
                   "description": "追加条項あり。利用者の手元で取得し、変更を加えてビルドする。同梱しない"})  # fmt: skip
     for name, data in sorted(files.items()):
-        if name.startswith("fixtures/build/") and name.endswith(".exe"):
+        if name.startswith("fixtures/build/") and name.endswith((".exe", ".dll")):
             parts.append({"type": "file", "name": name, "hashes": [{"alg": "SHA-256", "content": sha(data)}],
                           "description": "ソースから再現ビルドした無害な検体"})  # fmt: skip
     unique = {json.dumps(p, sort_keys=True): p for p in parts}

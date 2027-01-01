@@ -54,3 +54,14 @@ def test_simulated_peer_answers_names_and_http(lab, store, allow):
 def test_registered_samples_have_no_peer_unless_declared(lab):
     _, r, _ = lab("F00")
     assert r.coverage["network_peer"]["mode"] == "none" and not r.network
+
+
+@pytest.mark.case("UNP-01", "L2")
+def test_contents_are_kept_before_they_are_wiped(lab):
+    job, r, detail = lab("F24")
+    assert job.state is JobState.complete and r.execution["exit_code"] == 0, detail
+    (dump,) = r.memory
+    assert "made_executable" in {p["when"] for p in dump["pieces"]}, dump
+    assert [c.CNCs for c in r.configs if c.status == "ok"] == [WANTED], r.configs
+    (rule,) = [m for m in r.matches if m.rule == "makes_written_memory_executable"]
+    assert rule.status == "match", rule

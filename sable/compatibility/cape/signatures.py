@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from ...core.models import AttackMapping, Basis, Event, RuleMatch
+from ...processing import behavior
 
 Kind = Literal["direct_api", "direct_nt", "runner", "memory"]
 
@@ -99,7 +100,7 @@ def _starts(names: str) -> Callable[[Context], bool]:
 
 
 def _deletes_itself(c: Context) -> bool:
-    images = {_text(e, "path") for e in c.events if e.action == "process_start"}
+    images = {_text(e, "path") for e in c.events if e.action == "process_start"} | {"\\??\\c:\\sable\\sample.dll"}
     return _hit(c, [e for e in _done(c, "delete") if _text(e, "path") in images])
 
 
@@ -125,6 +126,31 @@ def _changes_many_files(c: Context) -> bool:
 def _makes_code(c: Context) -> bool:
     found = [e for e in c.events if e.category == "memory" and not e.parameters.get("image")]
     return _hit(c, [e for e in found if e.parameters.get("when") in ("made_executable", "freed")])
+
+
+def _injects(c: Context, hollow: bool) -> bool:
+    """内容を置いた先で動かそうとしたもの。動かす操作は、実行部品が対応せず失敗しても、試みとして数える。"""
+    children = {e.parameters.get("child") for e in c.events if e.parameters.get("operation") == "create"}
+    put = {
+        e.parameters.get("process"): e
+        for e in c.events
+        if e.parameters.get("operation") in behavior.PUTS and e.outcome == "success"
+        and int(str(e.parameters.get("size", 64))) >= 64
+    }  # fmt: skip
+    found = []
+    for e in c.events:
+        where = e.parameters.get("process")
+        operation = e.parameters.get("operation")
+        if (
+            operation in behavior.RUNS
+            and where in put
+            and hollow == (operation == "set_context_in_process" and where in children)
+        ):
+            found += [put[where], e]
+    return _hit(c, found)
+
+
+INJECTION = tuple(c for c, (_, o) in behavior.CALLS.items() if o in behavior.PUTS | behavior.RUNS)
 
 
 def _nt(name: str, description: str, ttps: tuple[str, ...], run: Callable[[Context], bool], *calls: str) -> Signature:
@@ -154,6 +180,10 @@ BEHAVIOR: tuple[Signature, ...] = (
         _starts(r"(mshta|rundll32|regsvr32|msiexec|installutil|regasm|regsvcs|msbuild)\.exe"), "NtCreateUserProcess"),
     _nt("changes_many_files", f"元からあった{MANY_FILES}件以上のファイルの名前を変えるか消した", ("T1486",),
         _changes_many_files, "NtSetInformationFile"),
+    _nt("injects_code", "ほかのプロセスに内容を置き、そこで動かそうとした", ("T1055",),
+        lambda c: _injects(c, False), *INJECTION),
+    _nt("replaces_child_program", "起動した子プロセスに内容を置き、動き始める場所を変えた", ("T1055.012",),
+        lambda c: _injects(c, True), *INJECTION),
     Signature("makes_written_memory_executable", "書き込んだ内容を実行可能に変えた。展開したコードの可能性がある",
               frozenset({"memory"}), ("T1027.002",), _makes_code),
 )  # fmt: skip

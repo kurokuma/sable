@@ -59,6 +59,7 @@ ENTRY = struct.Struct("<32sII")
 DISK_MAGIC = b"SABLEFX1"
 FLAG_MOCK_NETWORK = 1
 FLAG_SIMULATED_NETWORK = 2
+FLAG_LIBRARY, FLAG_WIN32, ORDINAL_SHIFT = 4, 8, 16
 # 観測できる公開関数。ゲストへは名前や番地ではなく、この並びの番号だけを渡す。init.c の POINTS と一致させる。
 POINTS = ("sable_point_begin", "sable_point_value", "sable_point_end")
 POINT_SHIFT = 8
@@ -68,6 +69,13 @@ MODE_RUN, MODE_PROBE, MODE_HANG, MODE_FLOOD = 0, 1, 2, 3
 def point_flags(points: Iterable[str]) -> int:
     """登録外の名前は ValueError。"""
     return sum(1 << POINT_SHIFT + POINTS.index(p) for p in set(points))
+
+
+def library_flags(arch: str, ordinal: int) -> int:
+    """DLLを読み込ませ、番号で指定した関数を呼ばせる。"""
+    if not 1 <= ordinal <= 0xFFFF:
+        raise ValueError("関数の番号が範囲外")
+    return FLAG_LIBRARY | (FLAG_WIN32 if arch == "x86" else 0) | ordinal << ORDINAL_SHIFT
 
 
 def fixture_disk(files: list[tuple[str, bytes]], seconds: int, mode: int = MODE_RUN, flags: int = 0) -> bytes:

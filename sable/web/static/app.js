@@ -45,11 +45,15 @@ const PROFILES = { static: "静的解析", standard: "VMで実行", diagnostic: 
 const CATEGORIES = { process: "プロセス", file: "ファイル", registry: "レジストリ", network: "通信", memory: "メモリ", debug: "デバッガ", runner: "実行基盤" };
 const WORDS = { start: "開始", create: "作成", terminate: "終了", open: "開く", read: "読込み", write: "書込み", delete: "削除",
   undelete: "削除の取消し", rename: "改名", resize: "サイズ変更", overwrite: "上書き", supersede: "置換え", set_value: "値の設定",
+  open_process: "ほかのプロセスを開く", write_process: "ほかのプロセスへの書込み", allocate_in_process: "ほかのプロセスでの領域確保",
+  protect_in_process: "ほかのプロセスの保護の変更", map_into_process: "ほかのプロセスへの対応づけ", unmap_in_process: "ほかのプロセスの対応づけの解除",
+  start_thread_in_process: "ほかのプロセスでのスレッド開始", queue_apc_in_process: "ほかのプロセスへのAPC", set_context_in_process: "ほかのプロセスの実行位置の変更",
+  resume_process: "ほかのプロセスの再開",
   query_value: "値の参照", delete_value: "値の削除", delete_key: "キーの削除", bind: "待受け準備", connect: "接続", send: "送信",
   receive: "受信", send_to: "送信", receive_from: "受信", keep: "保存", set_point: "観測点の設置", point: "観測点に到達" };
 const OUTCOMES = { success: "成功", denied: "拒否", failed: "失敗", unobserved: "未観測", unknown: "未確定" };
 const ENGINES = { yara: "YARA", capa: "capa", signature: "シグネチャ", suricata: "Suricata" };
-const QUIET = new Set(["open", "read", "query_value", "bind"]);
+const QUIET = new Set(["open", "read", "query_value", "bind", "open_process", "resume_process"]);
 const LIMIT = 500;
 
 const active = (j) => STATES[j.state][1] === "live";
@@ -108,7 +112,7 @@ function arrived(jobs) {
 function offerRun(form) {
   const on = policy.execute_samples;
   const box = h("input", { type: "checkbox", disabled: !on });
-  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版のEXEだけです。外部へは通信せず、VMの中の模擬の相手が答えます。" :
+  const note = h("p", { className: "note" }, on ? "選ばなければ静的解析だけを行います。実行できるのはx64版とx86版のEXEとDLLです。外部へは通信せず、VMの中の模擬の相手が答えます。" :
     "静的解析だけを行います。投入した検体の実行は、この機器では承認されていません（sable execution allow）。");
   $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), note);
 }
@@ -210,7 +214,7 @@ let current = null, film = { urls: [], timer: 0, number: 1 };
 const time = (ns) => (ns - (current.behavior.find((e) => e.monotonic_ns !== null)?.monotonic_ns ?? 0)) / 1e6;
 const contentOf = (p) => p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
   (p.operation === "keep" ? `${size(p.size)} ${p.protect}` : ""));
-const targetOf = (p) => (p.point ?? p.path ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
+const targetOf = (p) => (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? p.path ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
 const verb = (e) => WORDS[e.parameters.operation] ?? ({ guest_start: "VM開始", guest_stop: "VM終了", debug_point_set: "観測点の設置", debug_point: "観測点に到達", yara_match: "ルールに一致" })[e.action] ?? e.action;
 const loud = (e) => !QUIET.has(e.parameters.operation);
 
@@ -253,7 +257,7 @@ function overview(r) {
     r.screenshots.length ? panel("最後の画面", lastShot(r)) : null,
     x && panel("プロセス", tree(r)),
     panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["投入元", SOURCES[r.job.source]],
-      ["取得元", r.sample.origin], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
+      ["取得元", r.sample.origin], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
       ["記録の突合せ", check && { consistent: "食い違いなし", incomplete: "記録が途中までなので、一部だけ確認", inconsistent: `食い違いあり\n${check.findings.join("\n")}` }[check.status]],
@@ -402,7 +406,7 @@ function memory(r) {
     r.memory.map((m) => [h("h2", {}, `PID ${m.process_id}${m.complete ? "" : "（途中まで）"}`), table([
       ["番地", (p) => mono("0x" + p.address.toString(16)), "w"], ["大きさ", (p) => size(p.size), "n"], ["保護", (p) => mono(p.protect), "w"],
       ["種類", (p) => p.image ? "実行ファイルの領域" : "確保したメモリ"],
-      ["写した時", (p) => ({ made_executable: "実行可能に変えた時", freed: "解放する時", stopped: "時間切れの時" })[p.when] ?? "終了時", "w"]], m.pieces)]),
+      ["写した時", (p) => ({ made_executable: "実行可能に変えた時", freed: "解放する時", stopped: "時間切れの時", injected: `PID ${p.target}へ書いた時` })[p.when] ?? "終了時", "w"]], m.pieces)]),
     r.artifacts.some((a) => a.method.startsWith("memory:")) && panel("メモリから取り出したもの", h("ul", { className: "list" },
       r.artifacts.filter((a) => a.method.startsWith("memory:")).map((a) => h("li", {}, a.name, h("small", { className: "mono" }, `${size(a.size)} ${a.sha256}`))))));
 }

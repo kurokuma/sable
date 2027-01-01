@@ -54,6 +54,15 @@ CASES = {
     "runs_command_interpreter": [event("process", "create", path=C + "Windows\\System32\\cmd.exe")],
     "runs_proxy_binary": [event("process", "create", path=C + "Windows\\System32\\rundll32.exe")],
     "changes_many_files": [event("file", "rename", path=f"{C}d\\{i}.doc", target="x") for i in range(20)],
+    "injects_code": [
+        event("process", "write_process", process=12, size=4096),
+        event("process", "start_thread_in_process", "failed", process=12),
+    ],
+    "replaces_child_program": [
+        event("process", "create", path=C + "Windows\\System32\\svchost.exe", child=12),
+        event("process", "map_into_process", process=12),
+        event("process", "set_context_in_process", process=12),
+    ],
     "makes_written_memory_executable": [event("memory", "kept", when="made_executable", image=False)],
 }
 
@@ -93,3 +102,18 @@ def test_what_was_not_recorded_is_unknown():
     assert got["makes_written_memory_executable"] == "unknown" and got["persistence_autorun"] == "no_match"
     found, _ = evaluate([], {"direct_nt", "runner", "memory"}, True, frozenset(behavior.CALLS))
     assert {m.status for m in found if m.rule in CASES} == {"partial"}
+
+
+@pytest.mark.case("INJ-01", "L1")
+def test_starting_a_program_is_not_injection():
+    """普通の起動でも、親は子に短い情報を書き、止めてあったスレッドを動かす。"""
+    ordinary = [event("process", "create", path="x", child=12),
+                event("process", "write_process", process=12, size=8),
+                event("process", "set_context_in_process", process=12),
+                event("process", "resume_process", process=12)]  # fmt: skip
+    assert hit(ordinary) == set()
+    put = event("process", "write_process", process=12, size=4096)
+    assert hit([put]) == set()
+    assert hit([put, event("process", "queue_apc_in_process", process=16)]) == set()  # 別のプロセス
+    failed = event("process", "write_process", "failed", process=12, size=4096)
+    assert hit([failed, event("process", "start_thread_in_process", process=12)]) == set()

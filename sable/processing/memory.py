@@ -2,6 +2,7 @@
 
 b"SABLEMEM" | u32 版 | u32 PID のあとに {番地, 割当ての先頭, 時刻ns, 大きさ, 保護, 種類, 印} と内容が続く。
 大きさ0が終わりで、印が1なら全体、0なら上限で途中まで。ほかの印は、いつ写したかを表す。
+印が4のものは、ほかのプロセスへ書いた内容で、番地はその中のもの、種類はそのPIDである。
 """
 
 from __future__ import annotations
@@ -14,9 +15,10 @@ MAGIC = b"SABLEMEM"
 HEAD = struct.Struct("<8sII")
 PIECE = struct.Struct("<QQQIIII")
 MAX_PIECES = 4096
-WHEN = {0: "exit", 1: "made_executable", 2: "freed", 3: "stopped"}
-"""終了時、書き込んだ領域を実行可能に変える直前、実行可能な領域を解放する直前、時間切れで止める直前。"""
+WHEN = {0: "exit", 1: "made_executable", 2: "freed", 3: "stopped", 4: "injected"}
+"""終了時、書き込んだ領域を実行可能に変える直前、実行可能な領域を解放する直前、時間切れで止める直前、ほかのプロセスへ書く直前。"""
 IMAGE = 0x1000000
+GIVEN = 4
 MAX_PROGRAM = 8 << 20
 MAX_PROGRAMS = 8
 PROTECT = {2: "r--", 4: "rw-", 8: "rw-c", 0x20: "r-x", 0x40: "rwx", 0x80: "rwxc"}
@@ -55,8 +57,9 @@ def run(data: bytes, _: list[str]) -> dict[str, Any]:
         kept = min(size, len(data) - at)
         if kept:
             pieces.append({"address": address, "allocation": base, "ns": ns, "size": kept, "offset": at,
-                           "protect": PROTECT.get(protect & 0xFF, hex(protect)), "image": kind == IMAGE,
-                           "when": WHEN.get(flag, "exit")})  # fmt: skip
+                           "protect": PROTECT.get(protect & 0xFF, hex(protect)), "when": WHEN.get(flag, "exit"),
+                           "image": kind == IMAGE and flag != GIVEN}
+                          | ({"target": kind} if flag == GIVEN else {}))  # fmt: skip
         if kept < size:
             break
         at += size
@@ -66,8 +69,15 @@ def run(data: bytes, _: list[str]) -> dict[str, Any]:
 def programs(data: bytes, pieces: list[dict[str, Any]]) -> list[tuple[int, str, bytes]]:
     """確保した領域に置かれたPEを、空のページを0で埋めて一つに戻す。(番地, 時点, メモリ上の並びのままの内容)"""
     groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    start: dict[str, Any] = {}
+    for p in sorted((p for p in pieces if "target" in p), key=lambda p: (p["target"], p["address"])):
+        # ほかのプロセスでの割当ては分からない。PEの先頭から上限までの間に書かれたものを、一つとみなす
+        far = not start or p["target"] != start["target"] or p["address"] + p["size"] - start["address"] > MAX_PROGRAM
+        if far or data[p["offset"] : p["offset"] + 2] == b"MZ":
+            start = p
+        groups.setdefault((start["address"], f"injected:{p['target']}"), []).append(p)
     for p in pieces:
-        if not p["image"]:
+        if not p["image"] and "target" not in p:
             groups.setdefault((p["allocation"], p["when"]), []).append(p)
     out: list[tuple[int, str, bytes]] = []
     for (_, when), parts in groups.items():

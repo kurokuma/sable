@@ -47,6 +47,6 @@ SABLE_PERF=1 SABLE_RESULTS=results/performance-case.json timeout 300 python3 -m 
 tail -n 30 results/performance.log
 # T50-06はPrismのある実機、T60-03の残りはARM64の実機が要るので、P5とP6はここでは通過しない。不合格だけを失敗に数える
 for phase in P5 P6; do python3 tests/gate.py "$phase" | tee "$diag/gate"; grep -q ' FAIL$' "$diag/gate" && code=1; done
-for phase in P0 P2 P3 P4 P7 P8 P9 ISO EXEC UNP; do python3 tests/gate.py "$phase" || code=1; done
+for phase in P0 P2 P3 P4 P7 P8 P9 ISO EXEC UNP INJ FMT; do python3 tests/gate.py "$phase" || code=1; done
 echo "SABLE_DYNAMIC_CHECK code=$code"
 exit $code

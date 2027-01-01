@@ -72,7 +72,7 @@ def run(c, fixture="F00", profile=Profile.standard):
 @pytest.mark.case("T00-01", "L1")
 def test_build_manifest_verifies_every_pe(allow):
     pes = [f for f in allow.catalog.fixtures if f.fixture_kind == "benign_pe"]
-    assert len(pes) == 17
+    assert len(pes) == 19
     for f in pes:
         assert f.variants == ["x64", "x86", "arm64"]
         for v in f.variants:
@@ -86,8 +86,11 @@ def test_sources_use_no_forbidden_api():
               "SetWindowsHook", "CryptEncrypt", "URLDownload", "WinExec", "ShellExecute", "LoadLibrary",
               "GetProcAddress", "RunOnce", "CurrentVersion", "CreateService", "IsDebuggerPresent",
               "AdjustToken"]  # fmt: skip
+    # F24だけは、設定の文字列を置いた領域の保護を変える。コードは実行しない。利用者が個別に認めた例外
+    allowed = {"F24_code_region": {"VirtualAlloc", "VirtualProtect"}}
     for path in (Path(__file__).parents[2] / "fixtures/src").rglob("*.[ch]"):
-        assert not [b for b in banned if b in path.read_text("utf-8")], path
+        found = {b for b in banned if b in path.read_text("utf-8")}
+        assert found <= allowed.get(path.parent.name, set()), path
 
 
 # --- T00-02: 能力や条件が足りなければ開始しない ---
