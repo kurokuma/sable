@@ -18,7 +18,6 @@ from sable.core.fixtures import UPLOAD
 from sable.core.models import Job, JobState, Profile
 from sable.web.server import create_app
 
-AUTH = {"Authorization": "Bearer secret"}
 PASSWORD = "infected-試験"
 
 
@@ -99,20 +98,24 @@ def test_hostile_archives(c):
 
 
 def test_web_upload_and_delete(c, store):
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
         data = archive({"one.bin": b"SABLE_ONE"})
         names = {"X-SABLE-Name": quote("検体.zip"), "X-SABLE-Password": quote(PASSWORD)}
-        (job,) = web.post("/api/v1/uploads", headers=AUTH | names, content=data).json()
+        (job,) = web.post("/api/v1/uploads", headers=names, content=data).json()
         assert job["name"] == "one.bin"
-        bad = web.post("/api/v1/uploads", headers=AUTH | {"X-SABLE-Password": "no"}, content=data)
+        bad = web.post("/api/v1/uploads", headers={"X-SABLE-Password": "no"}, content=data)
         assert bad.status_code == 422 and "パスワード" in bad.json()["detail"]
-        assert web.post("/api/v1/uploads", headers=AUTH, content=b"x" * ((32 << 20) + 1)).status_code == 413
-        off = web.post("/api/v1/urls", headers=AUTH, json={"url": "https://example.com/"})
+        (plain,) = web.post("/api/v1/uploads?name=a.txt", content=b"SABLE_TWO").json()
+        assert plain["name"] == "a.txt" and c.wait(plain["job_id"], 60)
+        form = web.post("/api/v1/uploads", files={"file": ("a.txt", b"SABLE_TWO")})
+        assert form.status_code == 415 and len(store.list_jobs(50, 0)) == 2
+        assert web.post("/api/v1/uploads", content=b"x" * ((32 << 20) + 1)).status_code == 413
+        off = web.post("/api/v1/urls", json={"url": "https://example.com/"})
         assert off.status_code == 422 and "無効" in off.json()["detail"]
         c.wait(job["job_id"], 60)
-        assert web.delete(f"/api/v1/jobs/{job['job_id']}", headers=AUTH).status_code == 204
-        assert web.get(f"/api/v1/jobs/{job['job_id']}", headers=AUTH).status_code == 404
-        assert web.delete(f"/api/v1/jobs/{job['job_id']}", headers=AUTH).status_code == 404
+        assert web.delete(f"/api/v1/jobs/{job['job_id']}").status_code == 204
+        assert web.get(f"/api/v1/jobs/{job['job_id']}").status_code == 404
+        assert web.delete(f"/api/v1/jobs/{job['job_id']}").status_code == 404
         assert not (store.blobs / job["sample_sha256"][:2] / job["sample_sha256"]).exists()
 
 

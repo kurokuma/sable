@@ -158,13 +158,25 @@ sable submit F00 --variant x64 --profile standard       # 付属の無害な検�
 sable serve
 ```
 
-表示されたURLを同じPCのブラウザーで開きます。127.0.0.1でだけ待ち受けます。別のPCから見るときは、そのPCで次を実行したまま、同じURLを開きます。
+表示されたURLを同じPCのブラウザーで開きます。127.0.0.1でだけ待ち受け、認証はありません。複数人で使うPCには向きません。別のPCから見るときは、そのPCで次を実行したまま、同じURLを開きます。
 
 ```bash
 ssh -N -L 8765:127.0.0.1:8765 利用者@解析用のPC
 ```
 
 `sable serve --allow-url` で起動すると、URLから検体を取得できます。取得は解析用のPCから直接行うため、接続元のIPアドレスが相手に伝わります。
+
+### APIから使う
+
+画面を開いている間は、同じアドレスでAPIを使えます。
+
+```bash
+curl --data-binary @sample.exe "http://127.0.0.1:8765/api/v1/uploads?name=sample.exe"   # 投入。job_idが返る
+curl http://127.0.0.1:8765/api/v1/jobs/JOB_ID                                            # 状態
+curl http://127.0.0.1:8765/api/v1/jobs/JOB_ID/report -o report.json                      # レポート
+```
+
+VMでの実行、暗号化ZIP、ほかの経路は [docs/api.md](docs/api.md) にあります。
 
 ### 投入した検体をVMで実行する
 
@@ -208,7 +220,7 @@ sable prune --days 30                           # 30日より前に終わった�
 
 ## 仕様に対する進捗
 
-[開発仕様書](spec.md)と比べた、0.9.0時点の状態です。仕様の機能24件のうち、対象外の1件を除く23件では、実装済みが12件、一部だけが10件、未対応が1件です。「済」は無害な検体と合成データの試験に合格したという意味で、本物のマルウェアでの効果を示すものではありません。
+[開発仕様書](spec.md)と比べた、0.10.0時点の状態です。仕様の機能24件のうち、対象外の1件を除く23件では、実装済みが12件、一部だけが10件、未対応が1件です。「済」は無害な検体と合成データの試験に合格したという意味で、本物のマルウェアでの効果を示すものではありません。
 
 ### 開発フェーズ
 
@@ -252,7 +264,7 @@ sable prune --days 30                           # 30日より前に終わった�
 | A19 | スクリーンショット、操作画面 | 済 | 画面のコマ送り。人が操作する画面は作らない方針 |
 | A20 | JSON、HTML、検索、比較、根拠の表示 | 済 | |
 | A21 | STIX、OpenCTI、MISP、Slack | 一部 | Slackは未対応。OpenCTIとMISPは模擬サーバーでだけ確認 |
-| A22 | REST API、MCP | 済 | MCPは読み取り専用 |
+| A22 | REST API、MCP | 済 | 仕様にあるローカル認証は、利用者の判断で外した。MCPは読み取り専用 |
 | A23 | LLMによるレポートの補助 | 済 | 既定で無効。実際のLLMの文の質は未評価 |
 | A24 | Windows全体のメモリ、カーネルドライバー | 対象外 | 仕様で対象外 |
 
@@ -312,6 +324,7 @@ SABLEは、CAPEのYARAルールとCAPE-parsersを利用しています。CAPEの
 |---|---|
 | [install.md](docs/install.md) | 導入、更新、巻き戻し、削除、バックアップ |
 | [linux-runner.md](docs/linux-runner.md) | 観測の範囲、模擬サーバー、リポジトリから直接使う手順 |
+| [api.md](docs/api.md) | APIの使い方 |
 | [isolation.md](docs/isolation.md) | 隔離の設計、残っている危険、実行の承認 |
 | [config-extraction.md](docs/config-extraction.md) | ファミリーの判定と設定の抽出 |
 | [summary.md](docs/summary.md) | 要約と、任意のLLM |

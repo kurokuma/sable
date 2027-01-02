@@ -25,7 +25,7 @@ def lab(allow, store, tmp_path, monkeypatch):
     monkeypatch.setenv("SABLE_HOME", str(tmp_path / "home"))
     backend = FakeBackend(done())
     c = Controller(store, allow, backend)
-    with TestClient(create_app(c, "t", {"testserver"}), headers={"Authorization": "Bearer t"}) as client:
+    with TestClient(create_app(c, {"testserver"})) as client:
         yield c, backend, client
     c.close()
 
@@ -50,7 +50,7 @@ def test_later_features_cannot_run_anything_or_change_results(lab, store):
 def test_permissions_are_the_reviewed_ones(lab):
     _, _, client = lab
     routes = {(m, r.path) for r in client.app.routes for m in r.methods if r.path.startswith("/api/")}
-    assert {x for x in routes if x[0] != "GET"} == CHANGING | READING
+    assert {x for x in routes if x[0] not in ("GET", "HEAD")} == CHANGING | READING
     assert {p.value for p in Profile} == {"static", "standard", "diagnostic"}
     assert set(mcp.TOOLS) == {"list_jobs", "get_job", "get_summary", "get_section", "get_events", "get_iocs",
                               "compare_jobs"}  # fmt: skip

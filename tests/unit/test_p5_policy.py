@@ -48,7 +48,7 @@ def test_points_need_diagnostic_and_a_registered_fixture(lab):
 @pytest.mark.case("T50-07", "L0")
 def test_api_refuses_controls(lab, store):
     c, backend = lab
-    client = TestClient(create_app(c, "t", {"testserver"}), headers={"Authorization": "Bearer t"})
+    client = TestClient(create_app(c, {"testserver"}))
     body = {"fixture_id": "F13", "variant": "x64", "profile": "diagnostic"}
     assert client.post("/api/v1/jobs", json=body | {"points": ["ntdll.dll+NtClose"]}).status_code == 422
     assert client.post("/api/v1/jobs", json=body | {"action": "continue"}).status_code == 422

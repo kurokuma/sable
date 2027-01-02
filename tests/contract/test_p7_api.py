@@ -15,8 +15,6 @@ from sable.core.store import ReadOnlyStore, StoreError
 from sable.integrations import mcp
 from sable.web.server import create_app
 
-AUTH = {"Authorization": "Bearer secret"}
-
 
 @pytest.fixture
 def c(store, allow):
@@ -31,7 +29,7 @@ def done(c, fid, variant):
 
 @pytest.mark.case("T70-05", "L4")
 def test_rest_contract(c):
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765", headers=AUTH) as t:
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
         assert t.get("/api/v1/jobs").json() == []
         ids = [done(c, "F17", v) for v in "abc"]
         pages = [t.get(f"/api/v1/jobs?limit=2&offset={n}").json() for n in (0, 2, 4)]

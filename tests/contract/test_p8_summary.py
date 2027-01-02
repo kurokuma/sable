@@ -288,9 +288,7 @@ def test_proposed_actions_do_nothing(c, report, stub, tmp_path):
 def test_api_and_cli(c, report, stub, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("SABLE_HOME", str(tmp_path))
     path = f"/api/v1/reports/{report.job.job_id}/summary"
-    with TestClient(create_app(c, "secret", {"127.0.0.1:1"}), base_url="http://127.0.0.1:1") as t:
-        assert t.get(path).status_code == t.post(path, json={}).status_code == 401
-        t.headers["Authorization"] = "Bearer secret"
+    with TestClient(create_app(c, {"127.0.0.1:1"}), base_url="http://127.0.0.1:1") as t:
         got = t.get(path).json()
         assert not got["llm"]["enabled"] and got["summary"] is None and got["brief"]["sections"]
         assert not t.post(path, json={}).json()["used"]

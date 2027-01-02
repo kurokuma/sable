@@ -11,15 +11,13 @@ from pydantic import ValidationError
 from sable.core import store as storing
 from sable.core.controller import Controller, Rejected
 from sable.core.fixtures import RunOptions, file_type, why_not_runnable
-from sable.core.models import Cleanup, ExecutionResult, JobState
+from sable.core.models import Cleanup, ExecutionResult, Job, JobState
 from sable.core.store import StoreError
 from sable.processing import behavior
 from sable.processing.integrity import check, decrypted
 from sable.processing.pipeline import network_iocs
 from sable.runners import protocol
 from sable.web.server import create_app
-
-AUTH = {"Authorization": "Bearer secret"}
 
 
 class Recorder:
@@ -142,14 +140,14 @@ def test_library_is_started_by_a_chosen_function(lab, store, allow):
 @pytest.mark.case("EXEC-01", "L0")
 def test_web_needs_an_explicit_request(lab, store, exe):
     c = lab()
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
-        ask = AUTH | {"X-SABLE-Execute": "1"}
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
+        ask = {"X-SABLE-Execute": "1"}
         assert web.post("/api/v1/uploads", headers=ask, content=exe).status_code == 422
         c.allow_url = True
-        refused = web.post("/api/v1/urls", headers=AUTH, json={"url": "https://a.invalid/", "execute": True})
+        refused = web.post("/api/v1/urls", json={"url": "https://a.invalid/", "execute": True})
         assert refused.status_code == 422 and "承認" in refused.json()["detail"]
         store.permit_execution("試験")
-        for headers, profile in ((AUTH, "static"), (AUTH | {"X-SABLE-Execute": "yes"}, "static"), (ask, "standard")):
+        for headers, profile in (({}, "static"), ({"X-SABLE-Execute": "yes"}, "static"), (ask, "standard")):
             (job,) = web.post("/api/v1/uploads", headers=headers, content=exe).json()
             assert job["profile"] == profile
             c.wait(job["job_id"], 60)
@@ -209,12 +207,20 @@ def test_how_to_run_can_be_chosen(lab, store, allow, exe):
             assert r.policy["limits"]["wall_timeout_seconds"] == 9
     with pytest.raises(Rejected, match="DLLだけ"):
         c.submit_bytes("a.exe", exe, execute=True, options=RunOptions(entry="x"))
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
-        ask = AUTH | {"X-SABLE-Execute": "1", "X-SABLE-Name": "a.exe"}
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as web:
+        ask = {"X-SABLE-Execute": "1", "X-SABLE-Name": "a.exe"}
         given = quote(json.dumps({"arguments": "/日本語", "seconds": 7}))
         (job,) = web.post("/api/v1/uploads", headers=ask | {"X-SABLE-Options": given}, content=exe).json()
         c.wait(job["job_id"], 60)
         assert store.get_report(job["job_id"]).execution["requested"]["arguments"] == "/日本語"
+        given = {"name": "b.exe", "execute": "true", "arguments": '/q "a b"', "seconds": 8}
+        (job,) = web.post("/api/v1/uploads", params=given, content=exe).json()
+        c.wait(job["job_id"], 60)
+        assert store.get_report(job["job_id"]).execution["requested"]["arguments"] == '/q "a b"'
+        waiting = Job(fixture_id="UPLOAD", variant="", sample_sha256="0" * 64, profile="static")
+        store.add_job(waiting, 1)
+        assert web.get(f"/api/v1/jobs/{waiting.job_id}/report").status_code == 409  # まだ終わっていない
+        assert web.post("/api/v1/uploads", params=given | {"seconds": 900}, content=exe).status_code == 422
         for bad in ("{", "[]", quote('{"seconds": 900}')):
             assert web.post("/api/v1/uploads", headers=ask | {"X-SABLE-Options": bad}, content=exe).status_code == 422
 

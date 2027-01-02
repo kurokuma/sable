@@ -1,10 +1,7 @@
 "use strict";
 // 検体由来の値は h() が文字列として入れる。HTMLとして解釈させず、リンクにもしない。
 const $ = (id) => document.getElementById(id);
-if (location.hash.length > 1 && !location.hash.startsWith("#/")) {
-  sessionStorage.setItem("token", location.hash.slice(1));
-  history.replaceState(null, "", "/#/");
-}
+if (!location.hash.startsWith("#/")) history.replaceState(null, "", "/#/"); // 以前の認証つきのURLも、そのまま開ける
 
 function h(tag, attrs, ...children) {
   const e = Object.assign(document.createElement(tag), attrs);
@@ -13,11 +10,8 @@ function h(tag, attrs, ...children) {
 }
 
 async function request(path, options = {}) {
-  const r = await fetch("/api/v1" + path, {
-    ...options, headers: { Authorization: "Bearer " + (sessionStorage.getItem("token") || ""), ...options.headers },
-  });
+  const r = await fetch("/api/v1" + path, options);
   if (r.ok) return r;
-  if (r.status === 401) throw new Error("認証が必要です。sable serve が表示したURLで開いてください");
   const detail = (await r.json().catch(() => ({}))).detail;
   throw Object.assign(new Error(typeof detail === "string" ? detail : `要求が正しくありません（${r.status}）`), { status: r.status });
 }
@@ -842,7 +836,7 @@ async function route() {
   }
   if (name === "job") await report(id, tab); else if (name === "diff") await differences(id.split(",")); else if (name === "system") await system(); else await list();
 }
-addEventListener("hashchange", () => location.hash.startsWith("#/") ? guard(route)() : location.reload()); // 後者は認証つきのURL
+addEventListener("hashchange", () => location.hash.startsWith("#/") ? guard(route)() : location.reload());
 
 guard(async () => {
   const health = await get("/health");

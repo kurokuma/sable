@@ -11,8 +11,6 @@ from sable.core.models import JobState, Profile, utcnow
 from sable.core.store import Store, StoreError, restore
 from sable.web.server import create_app
 
-AUTH = {"Authorization": "Bearer secret"}
-
 
 @pytest.fixture
 def c(store, allow):
@@ -98,27 +96,25 @@ def test_search(c, store):
 
 
 @pytest.mark.case("T60-09", "L0")
-def test_reports_and_artifacts_need_the_token(c):
+def test_reports_and_artifacts_are_guarded(c):
     job = done(c, "F09", "zip")
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
         for path in ("", "/report", "/report?format=html", "/events", "/artifacts", "/configs", "/screenshots/1"):
-            for headers in ({}, {"Authorization": "secret"}, {"Authorization": "Bearer "}, {"Cookie": "token=secret"}):
+            for headers in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):
                 r = t.get(f"/api/v1/jobs/{job.job_id}{path}", headers=headers)
-                assert r.status_code == 401 and job.sample_sha256 not in r.text
-        assert t.get("/api/v1/jobs?token=secret").status_code == 401
-        found = t.get(f"/api/v1/jobs/{job.job_id}/artifacts", headers=AUTH).json()
+                assert r.status_code == 403 and job.sample_sha256 not in r.text
+        found = t.get(f"/api/v1/jobs/{job.job_id}/artifacts").json()
         assert found and not any("data" in a for a in found)
         for bad in ("../../etc/passwd", "..%2f..%2fstore%2fsable.db", found[0]["sha256"]):  # 内容を取り出す経路はない
-            assert t.get(f"/api/v1/jobs/{job.job_id}/artifacts/{bad}", headers=AUTH).status_code in (404, 405)
+            assert t.get(f"/api/v1/jobs/{job.job_id}/artifacts/{bad}").status_code in (404, 405)
 
 
 @pytest.mark.case("T60-09", "L0")
 def test_compare_api(c):
     a, b = done(c, "F17", "a").job_id, done(c, "F17", "c").job_id
-    with TestClient(create_app(c, "secret", {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
-        assert t.post("/api/v1/compare", json={"job_ids": [a, b]}).status_code == 401
-        d = t.post("/api/v1/compare", headers=AUTH, json={"job_ids": [a, b]}).json()
+    with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
+        d = t.post("/api/v1/compare", json={"job_ids": [a, b]}).json()
         assert [r["job_id"] for r in d["reports"]] == [a, b] and len(d["sections"]) == 7
         for ids, code in (([a], 422), ([a] * 6, 422), ([a, "none"], 404)):
-            assert t.post("/api/v1/compare", headers=AUTH, json={"job_ids": ids}).status_code == code
-        assert [j["job_id"] for j in t.get("/api/v1/jobs?q=fixture-campaign-beta", headers=AUTH).json()] == [b]
+            assert t.post("/api/v1/compare", json={"job_ids": ids}).status_code == code
+        assert [j["job_id"] for j in t.get("/api/v1/jobs?q=fixture-campaign-beta").json()] == [b]
