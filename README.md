@@ -179,7 +179,11 @@ sable report JOB_ID --format stix --output report.stix.json
 sable summary JOB_ID
 sable compare JOB_A JOB_B
 sable similar JOB_A JOB_B JOB_C
+sable delete JOB_ID                             # 解析結果と保存した検体を消す。元には戻せない
+sable prune --days 30                           # 30日より前に終わった解析を、確認なしで消す
 ```
+
+画面では、一覧の各行の「削除」で1件ずつ、チェックボックスで選んで「まとめて削除」で一度に消せます。どちらも確認を挟みます。解析中のものは、先に中止します。同じ検体の解析がほかに残っている間は、検体の本体は消えません。削除したことは監査ログに残ります。
 
 ## 主な限界
 

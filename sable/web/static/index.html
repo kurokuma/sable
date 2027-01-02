@@ -54,9 +54,11 @@
 <div class="bar"><h2 id="jobs-title">解析の一覧</h2>
 <div class="chips" id="states" role="group" aria-label="状態で絞る"></div>
 <button type="button" id="compare" disabled>比較する</button>
+<button type="button" id="remove-chosen" class="danger" disabled>まとめて削除</button>
+<button type="button" id="unpick" hidden>選択を解除</button>
 <select id="job-type" aria-label="種類で絞る"></select><select id="job-source" aria-label="投入元で絞る"></select><select id="job-profile" aria-label="解析方法で絞る"></select><select id="job-since" aria-label="期間で絞る"></select>
 <input id="job-search" type="search" maxlength="256" placeholder="名前・ハッシュ・設定・ルールで探す" aria-label="名前・ハッシュ・設定・ルールで探す"></div>
-<div class="panel flush"><table class="jobs"><thead><tr><th><span class="hide">比較に選ぶ</span></th><th>検体</th><th>種類</th><th>投入元</th><th>解析</th><th>状態</th><th>開始</th><th>所要</th></tr></thead><tbody id="jobs"></tbody></table>
+<div class="panel flush"><table class="jobs"><thead><tr><th><input type="checkbox" id="pick-all" aria-label="表示中の解析をすべて選ぶ"></th><th>検体</th><th>種類</th><th>投入元</th><th>解析</th><th>状態</th><th>開始</th><th>所要</th><th aria-label="操作"></th></tr></thead><tbody id="jobs"></tbody></table>
 <p class="empty" id="no-jobs" hidden></p></div>
 <button type="button" id="more" hidden>さらに表示</button>
 </section>
@@ -81,7 +83,7 @@
 
 <main id="system" hidden><h1>環境</h1><div id="health" class="grid"></div></main>
 
-<dialog id="ask"><form method="dialog"><p id="ask-text"></p><div class="row end"><button value="">やめる</button><button class="danger" value="yes">削除する</button></div></form></dialog>
+<dialog id="ask"><form method="dialog"><p id="ask-text"></p><ul id="ask-list" hidden></ul><div class="row end"><button value="">やめる</button><button class="danger" value="yes">削除する</button></div></form></dialog>
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>

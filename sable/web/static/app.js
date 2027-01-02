@@ -19,7 +19,7 @@ async function request(path, options = {}) {
   if (r.ok) return r;
   if (r.status === 401) throw new Error("認証が必要です。sable serve が表示したURLで開いてください");
   const detail = (await r.json().catch(() => ({}))).detail;
-  throw new Error(typeof detail === "string" ? detail : `要求が正しくありません（${r.status}）`);
+  throw Object.assign(new Error(typeof detail === "string" ? detail : `要求が正しくありません（${r.status}）`), { status: r.status });
 }
 const get = async (path) => (await request(path)).json();
 const post = async (path, body) => (await request(path, {
@@ -183,19 +183,57 @@ $("fixture").onchange = () => {
 
 // ---- 一覧
 let jobs = [], group = "すべて", wanted = 50, timer = 0;
-const chosen = new Set(), MOST = 5;
+const chosen = new Map(), MOST = 5; // 選んだ解析。絞込みを変えても残る。MOSTは一度に比べられる数
 const finished = (j) => !active(j) && !["rejected", "failed"].includes(j.state);
 
 function choosing() {
-  $("compare").disabled = chosen.size < 2;
-  $("compare").textContent = chosen.size ? `比較する（${chosen.size}件）` : "比較する";
-  for (const box of $("jobs").querySelectorAll("input")) box.disabled = !box.checked && chosen.size >= MOST;
+  const picked = [...chosen.values()], boxes = [...$("jobs").querySelectorAll("input")], on = boxes.filter((b) => b.checked).length;
+  const fit = picked.length >= 2 && picked.length <= MOST && picked.every(finished);
+  $("compare").disabled = !fit;
+  $("compare").title = fit ? "" : `レポートのある解析を2〜${MOST}件選ぶと比べられます`;
+  $("remove-chosen").disabled = !picked.length;
+  $("remove-chosen").textContent = picked.length ? `まとめて削除（${picked.length}件）` : "まとめて削除";
+  $("unpick").hidden = !picked.length;
+  $("pick-all").disabled = !boxes.length;
+  $("pick-all").checked = boxes.length > 0 && on === boxes.length;
+  $("pick-all").indeterminate = on > 0 && on < boxes.length;
 }
-$("compare").onclick = () => { location.hash = "#/compare/" + [...chosen].join(","); };
+$("compare").onclick = () => { location.hash = "#/compare/" + [...chosen.keys()].join(","); };
+$("remove-chosen").onclick = guard(() => removeJobs([...chosen.values()]));
+$("unpick").onclick = () => { chosen.clear(); rows(); };
+$("pick-all").onchange = () => {
+  const on = $("pick-all").checked;
+  for (const box of $("jobs").querySelectorAll("input")) if (box.checked !== on) box.click();
+};
 function pickBox(j) {
-  const box = h("input", { type: "checkbox", checked: chosen.has(j.job_id), ariaLabel: `${title(j)}を比較に選ぶ`,
-    onchange: () => { if (box.checked) chosen.add(j.job_id); else chosen.delete(j.job_id); choosing(); } });
-  return h("td", { onclick: (e) => e.stopPropagation() }, finished(j) && box);
+  const box = h("input", { type: "checkbox", checked: chosen.has(j.job_id), ariaLabel: `${title(j)}を選ぶ`,
+    onchange: () => { if (box.checked) chosen.set(j.job_id, j); else chosen.delete(j.job_id); choosing(); } });
+  return h("td", { onclick: (e) => e.stopPropagation() }, !active(j) && box);
+}
+
+// 確認してから消す。途中で失敗しても残りを続け、消せなかったものを最後に伝える。消したかどうかを返す
+async function removeJobs(targets) {
+  $("ask-text").textContent = `${targets.length === 1 ? `「${title(targets[0])}」` : `次の${targets.length}件`}の解析結果と、保存した検体を削除しますか。元には戻せません。`;
+  $("ask-list").replaceChildren(...(targets.length > 1 ? targets : []).map((j) =>
+    h("li", {}, title(j), h("small", {}, `${new Date(j.created).toLocaleString("ja-JP")} ${STATES[j.state][0]}`))));
+  $("ask-list").hidden = targets.length < 2;
+  $("ask").returnValue = "";
+  $("ask").showModal();
+  await new Promise((done) => $("ask").addEventListener("close", done, { once: true }));
+  if ($("ask").returnValue !== "yes") return false;
+  const failed = [];
+  for (const j of targets) {
+    try {
+      await request(`/jobs/${j.job_id}`, { method: "DELETE" });
+    } catch (e) {
+      if (e.status !== 404) { failed.push(`${title(j)}: ${e.message}`); continue; } // 404は別の画面などで削除済み
+    }
+    chosen.delete(j.job_id);
+    if (current?.job.job_id === j.job_id) current = null;
+  }
+  if (!$("home").hidden) await list();
+  if (failed.length) throw new Error(`${failed.length}件を削除できませんでした。${failed.slice(0, 3).join("、")}`);
+  return true;
 }
 
 function rows() {
@@ -212,7 +250,9 @@ function rows() {
     h("td", { className: "w" }, SOURCES[j.source]), h("td", { className: "w" }, PROFILES[j.profile]),
     h("td", {}, badge(j), j.reason && h("small", {}, j.reason)),
     h("td", { className: "w" }, new Date(j.created).toLocaleString("ja-JP")),
-    h("td", { className: "w" }, active(j) ? "" : `${((new Date(j.updated) - new Date(j.created)) / 1000).toFixed(1)}秒`))));
+    h("td", { className: "w" }, active(j) ? "" : `${((new Date(j.updated) - new Date(j.created)) / 1000).toFixed(1)}秒`),
+    h("td", { onclick: (e) => e.stopPropagation() }, !active(j) &&
+      h("button", { type: "button", className: "danger small", ariaLabel: `${title(j)}を削除`, onclick: guard(() => removeJobs([j])) }, "削除")))));
   $("no-jobs").hidden = shown.length > 0;
   choosing();
   $("no-jobs").textContent = jobs.length || $("job-search").value ? "条件に合う解析はありません" : "まだ解析がありません。上から検体を投入してください";
@@ -715,15 +755,7 @@ function exporter(id) {
 }
 
 async function remove(j) {
-  $("ask-text").textContent = `「${title(j)}」の解析結果と、保存した検体を削除しますか。元には戻せません。`;
-  $("ask").returnValue = "";
-  $("ask").showModal();
-  await new Promise((done) => $("ask").addEventListener("close", done, { once: true }));
-  if ($("ask").returnValue !== "yes") return;
-  await request(`/jobs/${j.job_id}`, { method: "DELETE" });
-  current = null;
-  chosen.delete(j.job_id);
-  location.hash = "#/";
+  if (await removeJobs([j])) location.hash = "#/";
 }
 
 async function report(id, tab) {
