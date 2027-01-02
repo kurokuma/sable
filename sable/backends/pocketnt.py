@@ -23,7 +23,7 @@ ARCHIVE_SHA256 = {
     "arm64": "ac17386b69286150810ba31409add62defe16c492defdce6eaba96eb101d3a04",
 }
 # runtime/patch の内容。変更したら tests/unit/test_runtime_patch.py が正しい値を示す
-OBSERVER_SHA256 = "2343aaca9d81373f30b531b7cce04b1e91892c608ff614dd4c4b257d533f6b0f"
+OBSERVER_SHA256 = "3f8c2b68853180a727220f8fbe9fdd4b98eab93c35276c1c3ab3c893e8ea2929"
 RESERVE = 512 << 20
 
 

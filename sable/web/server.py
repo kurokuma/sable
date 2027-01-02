@@ -117,7 +117,7 @@ def create_app(c: Controller, token: str, hosts: set[str]) -> FastAPI:
         def asset() -> Response:
             return Response((STATIC / name).read_bytes(), media_type=f"{kind}; charset=utf-8")
 
-    for name in ("theme.js", "app.js", "charts.js"):
+    for name in ("theme.js", "app.js", "charts.js", "traces.js"):
         serve(name, "text/javascript")
     for name in ("app.css", "charts.css"):
         serve(name, "text/css")

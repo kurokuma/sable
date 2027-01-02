@@ -160,6 +160,7 @@ function processTree(ix, { onpick, onrule, selected }) {
   const closed = ix.closed, box = h("div", { className: "lineage" }), known = new Set(all.map((p) => p.pid));
   const shown = (list) => list.filter((p) => ix.services || !p.service).sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
   const childrenOf = (pid) => shown(all.filter((p) => p.parent === pid && p.pid !== pid));
+  const countOf = (p, c) => CHANGES[c] ? changed(c, p.pid).length : p.counts[c]; // ファイルとレジストリは、変えた対象の数
   const card = (p, kids) => {
     const from = p.start ?? 0, to = Math.max(from, p.stop ?? (p.service ? p.last : ix.end));
     const bar = place(h("i", {}), { left: percent(Math.min(from / ix.end, .99)), width: percent(Math.max((to - from) / ix.end, .01)) });
@@ -171,10 +172,10 @@ function processTree(ix, { onpick, onrule, selected }) {
           p.code !== null && h("small", {}, `終了コード ${p.code}`)),
         p.command && h("code", {}, p.command),
         hint(h("span", { className: "life" }, bar), () => [seconds(to - from), `開始 ${p.start === null ? "不明" : seconds(from)}`, p.stop === null ? "終了の記録なし" : `終了 ${seconds(p.stop)}`])),
-      (p.rules.size > 0 || p.touches.size > 0 || LANES.some((c) => c !== "process" && p.counts[c])) && h("div", { className: "does" },
+      (p.rules.size > 0 || p.touches.size > 0 || LANES.some((c) => c !== "process" && countOf(p, c))) && h("div", { className: "does" },
         [...p.rules].map((rule) => h("button", { type: "button", className: "flag", title: "根拠の記録を見る", onclick: () => onrule(rule, p.pid) }, icon("alert"), rule)),
         [...p.touches].map((pid) => h("span", { className: "flag" }, icon("alert"), `PID ${pid}の中を操作`)),
-        LANES.filter((c) => c !== "process" && p.counts[c]).map((c) => h("span", {}, icon(c), `${CATEGORIES[c]} ${p.counts[c]}`))));
+        LANES.filter((c) => c !== "process" && countOf(p, c)).map((c) => h(...(CHANGES[c] ? ["button", { type: "button", title: "変更したものを見る", onclick: () => trace(c, p.pid) }] : ["span", {}]), icon(c), `${CATEGORIES[c]} ${countOf(p, c)}`))));
     return line;
   };
   const branch = (list, seen) => h("ul", {}, list.filter((p) => !seen.has(p.pid)).map((p) => {
@@ -225,7 +226,7 @@ const entropyChart = (sections) => h("div", { className: "bars" },
   h("p", { className: "note" }, "0から8で、点線は7です。7を超えるものは、圧縮や暗号化されたデータの可能性があります。それだけで悪性とは言えません。"));
 
 // ---- ATT&CK。戦術ごとに並べる
-const TACTICS = { "実行": ["T1059", "T1106", "T1129", "T1053", "T1204", "T1047"], "永続化": ["T1547", "T1543", "T1574", "T1136"], "権限昇格": ["T1134", "T1068", "T1548"],
+const TACTICS = { "実行": ["T1059", "T1106", "T1129", "T1053", "T1204", "T1047"], "永続化": ["T1547", "T1543", "T1574", "T1136", "T1546", "T1037"], "権限昇格": ["T1134", "T1068", "T1548"],
   "防御回避": ["T1055", "T1027", "T1070", "T1112", "T1140", "T1218", "T1480", "T1497", "T1562", "T1564", "T1620", "T1622", "T1036"], "認証情報": ["T1003", "T1056", "T1555", "T1552"],
   "探索": ["T1010", "T1012", "T1016", "T1033", "T1057", "T1082", "T1083", "T1087", "T1518", "T1614"], "収集": ["T1113", "T1115", "T1005", "T1560"],
   "指令と通信": ["T1071", "T1095", "T1105", "T1571", "T1573"], "影響": ["T1486", "T1489", "T1490", "T1529", "T1565", "T1496"] };

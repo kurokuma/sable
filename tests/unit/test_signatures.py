@@ -44,6 +44,17 @@ CASES = {
             path=C + "Users\\u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\a.lnk",
         )
     ],
+    "persistence_logon_script": [value("\\REGISTRY\\USER\\S-1-5-21\\Environment", "UserInitMprLogonScript")],
+    "persistence_active_setup": [
+        value(HKLM + "SOFTWARE\\Microsoft\\Active Setup\\Installed Components\\{1}", "StubPath")
+    ],
+    "persistence_ifeo": [
+        value(HKLM + "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\a.exe", "Debugger")
+    ],
+    "persistence_appinit": [value(HKLM + "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows", "AppInit_DLLs")],
+    "persistence_com": [value("\\REGISTRY\\USER\\S-1-5-21_Classes\\CLSID\\{1}\\InprocServer32", "")],
+    "persistence_lsa": [value(HKLM + "SYSTEM\\ControlSet001\\Control\\Lsa", "Security Packages")],
+    "persistence_scheduled_task": [event("file", "write", path=C + "Windows\\System32\\Tasks\\Updater")],
     "disables_defender": [value(HKLM + "SOFTWARE\\Policies\\Microsoft\\Windows Defender", "DisableAntiSpyware")],
     "modifies_hosts_file": [event("file", "write", path=C + "Windows\\System32\\drivers\\etc\\hosts")],
     "deletes_itself": [event("file", "delete", path=ME.upper())],
@@ -84,6 +95,9 @@ def test_similar_but_ordinary_behavior_does_not_match():
         value(HKU + "Windows\\CurrentVersion\\Run", "Updater", outcome="denied"),
         value(HKU + "Windows\\CurrentVersion\\RunMRU", "a"),
         value(HKLM + "SYSTEM\\ControlSet001\\Services\\x", "Start"),
+        value(HKLM + "SOFTWARE\\Classes\\CLSID\\{1}\\InprocServer32", "ThreadingModel"),
+        value(HKLM + "SOFTWARE\\Windows NT\\CurrentVersion\\Image File Execution Options\\a.exe", "MaxLoaderThreads"),
+        value("\\REGISTRY\\USER\\S-1-5-21\\Environment", "TEMP"),
         event("file", "read", path=C + "Windows\\System32\\drivers\\etc\\hosts"),
         event("file", "delete", path=C + "Temp\\sample.exe"),
         event("process", "create", path=C + "Temp\\b.exe", ns=2),

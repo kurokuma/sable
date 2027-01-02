@@ -117,3 +117,11 @@ td.clip { max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-spa
   .finder .bar { flex-wrap: wrap; }
   .netmap { grid-template-columns: minmax(0, 1fr) 2.5rem minmax(0, 1.4fr); }
 }
+
+.does button { background: none; color: inherit; }
+.does button:hover { border-color: var(--accent); }
+.who { display: grid; gap: .35rem; min-width: 11rem; }
+.who small { display: block; color: var(--dim); }
+.autorun { display: grid; gap: .3rem; }
+.value { white-space: pre-wrap; max-height: 12rem; overflow: auto; }
+td .does { margin-top: .3rem; }

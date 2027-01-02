@@ -69,6 +69,7 @@ What what_of(u32 ssn, const char* name) {
 }
 
 constexpr u32 kPreview = 64;
+constexpr u32 kValue = 1024;  // of a registry value: a command line that starts at logon has to be readable
 constexpr size_t kText = 1024;
 
 u64 now() {
@@ -77,11 +78,11 @@ u64 now() {
     return static_cast<u64>(t.tv_sec) * 1000000000ull + static_cast<u64>(t.tv_nsec);
 }
 
-std::string bytes(u64 at, u64 size) {
+std::string bytes(u64 at, u64 size, u32 most = kPreview) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     if (!at) return out;
-    for (u64 i = 0; i < std::min<u64>(size, kPreview); ++i) {
+    for (u64 i = 0; i < std::min<u64>(size, most); ++i) {
         const u8 b = gp<u8>(at)[i];
         out += kHex[b >> 4], out += kHex[b & 15];
     }
@@ -627,7 +628,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             o->wide("value", read_ustr(c.arg(1)));
             o->number("type", c.arg32(3));
             o->number("size", c.arg32(5));
-            o->text("data", bytes(c.arg(4), c.arg32(5)));
+            o->text("data", bytes(c.arg(4), c.arg32(5), kValue));
             break;
         case What::QueryValue:
             keep = o->key(c.arg(0));

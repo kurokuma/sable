@@ -83,6 +83,18 @@ def test_script_runs_with_its_arguments(run, name):
     assert {"create", "write", "delete"} <= mine, mine
 
 
+@pytest.mark.case("SCR-06", "L2")
+def test_who_changed_what_and_the_whole_registry_value(run):
+    """子のreg.exeが書いた長い値が切れずに残り、書いたプロセスと、その親をたどれる。自動起動の場所には書かない。"""
+    text = "C:\\sable_test\\" + "a" * 300
+    _, r, detail = run("a.bat", f'@reg.exe add HKCU\\Software\\SableTest /v Long /d "{text}" /f\r\n'.encode())
+    whole(r, detail)
+    (e,) = [e for e in r.behavior if e.parameters.get("value") == "Long" and e.parameters["operation"] == "set_value"]
+    assert e.parameters["data_text"] == text and e.subject.process_name == "reg.exe", e
+    first = next(x for x in r.behavior if x.action == "process_start")
+    assert e.subject.parent_ref == first.subject.process_id, (e.subject, first.subject)
+
+
 @pytest.mark.case("SCR-03", "L2")
 @pytest.mark.parametrize("name", HIDDEN)
 def test_what_a_script_unfolds_is_recorded(run, name):

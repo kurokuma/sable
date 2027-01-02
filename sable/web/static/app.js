@@ -295,10 +295,8 @@ const TABS = {
   behavior: ["挙動", (r) => r.behavior.length, behavior],
   screens: ["画面", (r) => r.screenshots.length, screens],
   network: ["通信", (r) => r.network.length, network],
-  files: ["ファイル", (r) => saved(r).length, (r) => h("div", { className: "stack" }, finder([
-    ["パス", (a) => a.name], ["大きさ", (a) => size(a.size), "n"],
-    ["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明（実行部品を含む）" : `展開（${a.method}）`],
-    ["SHA-256", (a) => mono(a.sha256)]], saved(r), [["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明" : "展開"]], "保存したファイルはありません"))],
+  files: ["ファイル", (r) => changed("file").length || saved(r).length, filesTab],
+  registry: ["レジストリ", () => changed("registry").length, registryTab],
   scripts: ["スクリプト", (r) => r.scripts.length, scripts],
   static: ["静的解析", () => null, statics],
   memory: ["メモリ", (r) => r.memory.length, memory],
@@ -324,7 +322,7 @@ function overview(r) {
       kind("ファイル操作", "file"), kind("レジストリ操作", "registry"), tile("通信", "network", r.network.filter((f) => !f.relay).length, open("network")),
       tile("画面", "screen", r.screenshots.length, open("screens")), tile("保存ファイル", "file", saved(r).length, open("files")), tile("抽出した設定", "config", found(r).length, open("intel"))),
     x && panel("いつ、何をしたか", timeline(ix, mine.filter(loud), { onpick: (c, from, to) => explore({ kinds: c ? [c] : [], from, to }) })),
-    x && panel("プロセスツリー", processTree(ix, { onpick: showProcess, onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
+    x && autoruns(r), x && panel("プロセスツリー", processTree(ix, { onpick: showProcess, onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
     h("div", { className: "cards" }, panel(`検出したもの（${hits.length}）`, hits.length ? h("ul", { className: "list" }, hits.slice(0, 30).map((m) => h("li", {},
       ix.rules.has(m.rule) ? h("button", { type: "button", className: "link", title: "根拠の記録を見る", onclick: () => explore({ rule: m.rule, changes: false }) }, m.rule) : m.rule,
       h("small", {}, [ENGINES[m.engine], m.description, m.attack.join("、"), m.synthetic && "試験用ルール"].filter(Boolean).join(" · "))))) :
@@ -361,24 +359,22 @@ function processes(r) {
     h("div", { className: "edr" }, h("section", { className: "panel" }, h("h2", {}, "プロセスツリー"), tree), p && details(r, p)));
 }
 function details(r, p) {
-  const mine = r.behavior.filter((e) => e.subject.process_id === p.pid), parent = ix.processes.get(p.parent);
+  const parent = ix.processes.get(p.parent);
   const kids = [...ix.processes.values()].filter((k) => k.parent === p.pid && k.pid !== p.pid);
   const link = (x) => h("button", { type: "button", className: "link", onclick: () => showProcess(x.pid) }, `${x.name || "名前は不明"}（PID ${x.pid}）`);
-  const did = (c) => [...new Map(mine.filter((e) => e.category === c && loud(e) && e.outcome === "success").map((e) => [`${verb(e)} ${targetOf(e.parameters)}`, e])).entries()];
-  const part = (name, c, items, show) => items.length > 0 && h("div", {}, h("h3", {}, `${name}（${items.length}）`), h("ul", { className: "list" }, items.slice(0, 8).map((x) => h("li", {}, show(x)))),
-    c && h("button", { type: "button", className: "quiet", onclick: () => explore({ pid: p.pid, kinds: [c] }) }, "記録をすべて見る"));
+  const part = (name, items, show) => items.length > 0 && h("div", {}, h("h3", {}, `${name}（${items.length}）`), h("ul", { className: "list" }, items.slice(0, 8).map((x) => h("li", {}, show(x)))));
   const flows = r.network.filter((f) => f.related_process_id === p.pid), names = new Map(r.network.flatMap((f) => f.dns.flatMap((m) => m.answers.map((a) => [a.value, m.questions[0]?.name]))));
   return h("section", { className: "panel detail-pane", ariaLabel: "選んだプロセスの詳細" },
     h("div", { className: "title" }, icon("process"), h("h2", {}, p.name || "名前は不明"), h("small", {}, `PID ${p.pid}`)),
     h("div", {}, h("h3", {}, "コマンドライン"), h("pre", { className: "command" }, p.command || "記録なし")),
-    facts([["実行ファイル", p.path && mono(p.path.replace("\\??\\", ""))], ["親", parent ? link(parent) : p.parent === null ? "なし（検体の起動）" : `PID ${p.parent}`],
+    facts([["実行ファイル", p.path && mono(tidy(p.path))], ["実行ファイルを作ったもの", originOf(p) || null], ["親", parent ? link(parent) : p.parent === null ? "なし（検体の起動）" : `PID ${p.parent}`],
       ["子", kids.length ? h("span", { className: "links-list" }, kids.map(link)) : "なし"],
       ["開始", p.start === null ? "記録なし" : seconds(p.start)], ["終了", p.stop === null ? "記録なし（止められたか、動き続けた）" : `${seconds(p.stop)}、終了コード ${p.code ?? "不明"}`]]),
-    part("検出", null, [...p.rules], (x) => h("button", { type: "button", className: "link", onclick: () => explore({ rule: x, pid: p.pid, changes: false }) }, x)),
-    part("起動に失敗したもの", null, p.failed, (x) => mono(x)),
-    part("スクリプト", null, r.scripts.filter((s) => s.process_id === p.pid), (s) => h("button", { type: "button", className: "link mono", onclick: open("scripts") }, (s.text ?? "（プログラム）").slice(0, 160))),
-    part("通信", null, flows, (f) => [`${f.protocol.toUpperCase()} ${names.get(f.destination) ?? f.destination}:${f.destination_port}`, h("small", {}, `送信 ${size(f.sent_bytes)}、受信 ${size(f.received_bytes)}`)]),
-    part("ファイル", "file", did("file"), ([x]) => mono(x)), part("レジストリ", "registry", did("registry"), ([x]) => mono(x)),
+    part("検出", [...p.rules], (x) => h("button", { type: "button", className: "link", onclick: () => explore({ rule: x, pid: p.pid, changes: false }) }, x)),
+    part("起動に失敗したもの", p.failed, (x) => mono(x)),
+    part("スクリプト", r.scripts.filter((s) => s.process_id === p.pid), (s) => h("button", { type: "button", className: "link mono", onclick: open("scripts") }, (s.text ?? "（プログラム）").slice(0, 160))),
+    part("通信", flows, (f) => [`${f.protocol.toUpperCase()} ${names.get(f.destination) ?? f.destination}:${f.destination_port}`, h("small", {}, `送信 ${size(f.sent_bytes)}、受信 ${size(f.received_bytes)}`)]),
+    changedBy(p.pid, "file", "ファイルの変更"), changedBy(p.pid, "registry", "レジストリの変更"),
     h("button", { type: "button", onclick: () => explore({ pid: p.pid }) }, "このプロセスの挙動を見る"));
 }
 
@@ -558,19 +554,19 @@ function behavior(r) {
   return box;
 }
 
-// 語と、列ごとの選択肢で絞れる表。picks は [見出し, 値を作る関数]
-function finder(columns, list, picks, none, start = "") {
+// 語と、列ごとの選択肢で絞れる表。picks は [見出し, 値か値の配列を作る関数]。text は語で探す文字列、preset は初めに選ぶ値
+function finder(columns, list, picks, none, start = "", { text = JSON.stringify, preset = {} } = {}) {
   if (!list.length) return empty(none);
-  const out = h("div", {}), count = h("output", {}), chosen = {}, word = h("input", { type: "search", value: start, placeholder: "この表の中を探す", ariaLabel: "この表の中を探す" });
+  const out = h("div", {}), count = h("output", {}), chosen = { ...preset }, word = h("input", { type: "search", value: start, placeholder: "この表の中を探す", ariaLabel: "この表の中を探す" });
   const fill = () => {
     const words = wordsOf(word.value);
-    const left = list.filter((x) => picks.every(([k, f]) => !chosen[k] || String(f(x)) === chosen[k]) && words.every((t) => JSON.stringify(x).toLowerCase().includes(JSON.stringify(t.body).slice(1, -1)) !== t.no));
+    const left = list.filter((x) => picks.every(([k, f]) => !chosen[k] || [f(x)].flat().map(String).includes(chosen[k])) && words.every((t) => text(x).toLowerCase().includes(text === JSON.stringify ? JSON.stringify(t.body).slice(1, -1) : t.body) !== t.no));
     count.textContent = `${left.length} / ${list.length}件`;
     out.replaceChildren(table(columns, left, "条件に合うものはありません"));
   };
   word.oninput = debounce(fill);
-  const selects = picks.map(([k, f]) => [k, [...new Set(list.map((x) => String(f(x))))].sort()]).filter(([, v]) => v.length > 1)
-    .map(([k, values]) => choice(k, "", [["", `${k}: すべて`], ...values.map((v) => [v, v])], (v) => { chosen[k] = v; fill(); }));
+  const selects = picks.map(([k, f]) => [k, [...new Set(list.flatMap((x) => [f(x)].flat().map(String)))].sort()]).filter(([, v]) => v.length > 1)
+    .map(([k, values]) => choice(k, chosen[k] ?? "", [["", `${k}: すべて`], ...values.map((v) => [v, v])], (v) => { chosen[k] = v; fill(); }));
   fill();
   return h("div", {}, h("div", { className: "bar" }, selects, count, word), out);
 }
@@ -583,7 +579,8 @@ function everywhere(r, text) {
     ["挙動", events, (e) => [`${verb(e)} ${targetOf(e.parameters)}`, `${e.subject.process_name ?? ""} ${e.monotonic_ns === null ? "" : `${ix.at(e.monotonic_ns).toFixed(0)} ms`}`], () => explore({ word: text, changes: false, services: true })],
     ["通信", r.network.filter((f) => has(JSON.stringify(f))), (f) => [`${f.protocol.toUpperCase()} ${f.destination}:${f.destination_port}`, [...f.dns.flatMap((m) => m.questions.map((q) => q.name)), ...f.http.map((x) => x.host + x.uri)].join("、")], open("network")],
     ["検出", r.matches.filter((m) => m.status === "match" && has(JSON.stringify(m))), (m) => [m.rule, m.description], open("overview")],
-    ["ファイル", saved(r).filter((a) => has(`${a.name} ${a.sha256}`)), (a) => [a.name, a.sha256], open("files")],
+    ["ファイル", [...changed("file").filter((x) => has(searchable(x))).map((x) => [x.path, [...x.by.keys()].map(nameOf).join("、")]), ...saved(r).filter((a) => !ix.changes.files.has(a.name.toLowerCase()) && has(`${a.name} ${a.sha256}`)).map((a) => [a.name, a.sha256])], (x) => x, () => trace("file", null, text.replaceAll('"', ""))],
+    ["レジストリ", changed("registry").filter((x) => has(searchable(x))), (x) => [x.path + (keyName(x) ? ` [${keyName(x)}]` : ""), `${[...x.by.keys()].map(nameOf).join("、")} ${x.data ?? ""}`], () => trace("registry", null, text.replaceAll('"', ""))],
     ["設定とIOC", [...found(r).filter((c) => has(JSON.stringify(c))).map((c) => [c.parser_id, c.CNCs.join("、")]), ...r.ioc_candidates.filter((i) => has(i.value)).map((i) => [i.value, i.type])], (x) => x, open("intel")],
     ["スクリプト", r.scripts.filter((s) => has(`${s.host}\n${s.name}\n${s.text ?? ""}`)), (s) => [(s.text ?? s.name).slice(0, 200), `${s.host.split("_")[0]} PID ${s.process_id}`], open("scripts")],
     ["文字列", (r.static.strings?.strings ?? []).filter((x) => has(x.value)), (x) => [x.value, `0x${x.offset.toString(16)}`], open("static")]].filter(([, l]) => l.length);
@@ -781,6 +778,7 @@ async function report(id, tab) {
   if (!location.hash.startsWith(`#/job/${id}`)) return;
   current = r;
   ix = indexOf(r);
+  ix.changes = changesOf(r, ix);
   focus = null;
   draw(tab);
 }
