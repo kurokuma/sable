@@ -7,7 +7,7 @@ import html
 import unicodedata
 from typing import Any
 
-from ..core.models import Report
+from ..core.models import Origin, Report
 from .brief import brief
 
 WORDS = {
@@ -21,6 +21,7 @@ WORDS = {
            "coverage": "観測範囲", "configs": "抽出設定", "matches": "ルール", "iocs": "IOC候補", "behavior": "挙動",
            "network": "通信", "scripts": "実行の直前のスクリプト", "debug": "観測点", "requests": "DNS・HTTP・TLS",
            "screens": "画面", "screens_note": "横に送ると実行順に見られる。時刻はゲストの申告値。",
+           "calls": "Win32 APIの呼出し", "restored": "復元したインポート情報",
            "sections": "PEセクション", "imports": "インポート", "artifacts": "派生物", "attack": "ATT&CK候補",
            "none": "なし", "more": "件を省略"},
     "en": {"title": "Analysis report", "notice": "Synthetic data from harmless fixtures; not a real-world threat.",
@@ -34,7 +35,7 @@ WORDS = {
            "network": "Network", "scripts": "Scripts as they were about to run",
            "debug": "Debug points", "requests": "DNS, HTTP, TLS", "screens": "Screens",
            "screens_note": "Scroll sideways to step through the run. Times are reported by the guest.",
-           "sections": "PE sections",
+           "calls": "Win32 API calls", "restored": "Imports restored from memory", "sections": "PE sections",
            "imports": "Imports", "artifacts": "Artifacts", "attack": "ATT&CK candidates", "none": "None",
            "more": "more omitted"},
 }  # fmt: skip
@@ -124,6 +125,7 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
         return out
 
     pe = r.static.get("pe", {})
+    calls = [e for e in r.behavior if e.origin is Origin.direct_api]
     parts = [
         summary(),
         table("overview", ["", ""], [*pairs(r.sample), ["type", r.job.file_type], ["job", r.job.job_id],
@@ -162,7 +164,15 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
                    ", ".join(d["rules"]), d["synthetic"], d["evidence_ref"]] for d in r.debug])] if r.debug else []),
         table("behavior", ["seq", "origin", "basis", "pid", "category", "action", "outcome", "parameters"],
               [[e.seq, e.origin, e.observed_or_inferred, e.subject.process_id, e.category, e.action, e.outcome,
-                e.parameters] for e in r.behavior]),
+                e.parameters] for e in r.behavior if e.origin is not Origin.direct_api]),
+        *([table("calls", ["seq", "pid", "library", "function", "outcome", "parameters"],
+                 [[e.seq, e.subject.process_id, e.parameters.get("library"), e.action, e.outcome,
+                   {k: v for k, v in e.parameters.items() if k != "library"}] for e in calls])] if calls else []),
+        *([table("restored", ["kind", "process", "address", "dll", "names"],
+                 [[i["kind"], i["process_id"], i["address"], dll,
+                   ", ".join(f["function"] for f in i["functions"] if f["library"] == dll)]
+                  for i in r.imports for dll in dict.fromkeys(f["library"] for f in i["functions"])])]
+          if r.imports else []),
         table("sections", ["name", "rva", "size", "entropy", "sha256"],
               [[s["name"], hex(s["rva"]), s["raw_size"], s["entropy"], s["sha256"]] for s in pe.get("sections", [])]),
         table("imports", ["dll", "names"], [[k, ", ".join(v)] for k, v in pe.get("imports", {}).items()]),

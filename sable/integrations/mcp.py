@@ -48,7 +48,7 @@ class OneJob(Model):
 class Section(Model):
     job_id: JobId
     section: Literal["static", "configs", "matches", "attack_mapping", "network", "artifacts", "memory", "debug",
-                     "scripts", "screenshots", "errors"]  # fmt: skip
+                     "scripts", "imports", "screenshots", "errors"]  # fmt: skip
     limit: Limit = 50
     offset: Offset = 0
 

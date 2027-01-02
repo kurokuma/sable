@@ -114,7 +114,7 @@ def test_compare_api(c):
     a, b = done(c, "F17", "a").job_id, done(c, "F17", "c").job_id
     with TestClient(create_app(c, {"127.0.0.1:8765"}), base_url="http://127.0.0.1:8765") as t:
         d = t.post("/api/v1/compare", json={"job_ids": [a, b]}).json()
-        assert [r["job_id"] for r in d["reports"]] == [a, b] and len(d["sections"]) == 7
+        assert [r["job_id"] for r in d["reports"]] == [a, b] and len(d["sections"]) == 8
         for ids, code in (([a], 422), ([a] * 6, 422), ([a, "none"], 404)):
             assert t.post("/api/v1/compare", json={"job_ids": ids}).status_code == code
         assert [j["job_id"] for j in t.get("/api/v1/jobs?q=fixture-campaign-beta").json()] == [b]

@@ -4,6 +4,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 export SABLE_HOME=${SABLE_HOME:-$PWD/.sable} PYTHONPATH=$PWD PYTHONDONTWRITEBYTECODE=1
 export SABLE_CAPA_RULES=$SABLE_HOME/rules/capa SABLE_CAPE_RULES=$SABLE_HOME/rules/cape
+export SABLE_CAPE_SIGNATURES=$SABLE_HOME/rules/cape-signatures
 export SABLE_GUEST_DIR=$SABLE_HOME/guest PATH=$SABLE_HOME/venv/bin:$PATH
 [ -f "$SABLE_HOME/base/base.json" ] || { echo "基底イメージがない。prepare_windows.sh を先に実行する"; exit 1; }
 mkdir -p results/data; rm -f results/{dynamic,install,performance-case}.json
@@ -50,6 +51,6 @@ SABLE_PERF=1 SABLE_RESULTS=results/performance-case.json timeout 300 python3 -m 
 tail -n 30 results/performance.log
 # T50-06はPrismのある実機、T60-03の残りはARM64の実機が要るので、P5とP6はここでは通過しない。不合格だけを失敗に数える
 for phase in P5 P6; do python3 tests/gate.py "$phase" | tee "$diag/gate"; grep -q ' FAIL$' "$diag/gate" && code=1; done
-for phase in P0 P2 P3 P4 P7 P8 P9 ISO EXEC UNP INJ FMT SCR; do python3 tests/gate.py "$phase" || code=1; done
+for phase in P0 P2 P3 P4 P7 P8 P9 ISO EXEC UNP INJ FMT SCR API; do python3 tests/gate.py "$phase" || code=1; done
 echo "SABLE_DYNAMIC_CHECK code=$code"
 exit $code

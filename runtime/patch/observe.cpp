@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -109,6 +110,20 @@ int output() {
     return fd;
 }
 
+// What is at an address of the program's, if there is anything.
+bool peek(void* to, u64 from, u64 size) {
+    const iovec mine{to, size}, there{reinterpret_cast<void*>(from), size};
+    return from && process_vm_readv(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
+}
+bool poke(u64 to, const void* from, u64 size) {
+    const iovec mine{const_cast<void*>(from), size}, there{reinterpret_cast<void*>(to), size};
+    return to && process_vm_writev(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
+}
+
+// Of apis.hpp: memory that is ours, and a page that is kept as all ends.
+bool added(u64 at);
+void addresses(u64 page, const char* body, size_t size, u64 allocation);
+
 // Whose the handle is, of a process or a thread, when that is not this process; otherwise 0.
 u64 another(u64 handle) {
     if (handle >= ~5ull) return 0;  // the current process, thread and their tokens
@@ -147,13 +162,16 @@ public:
         if (!open()) return;
         auto& as = AddressSpace::get();
         MemInfo m;
-        bool changed = false;
+        bool changed = false, rewritten = false;
+        u64 image_at = 0;
         u32 left = 2u << 20;
         for (int pass = 0; pass < 3; ++pass)  // its image, then code, then data
             for (u64 a = 0x10000; a < as.limit() && as.query(a, m, &changed) && m.RegionSize; a = m.BaseAddress + m.RegionSize) {
                 const bool run = m.Protect & kExecutable, image = m.Type == kImage;
                 if (m.State != 0x1000 || m.Protect & 0x100 || (m.Protect & 0xFF) == 1) continue;
-                if (!(m.Protect & kWritable) && !(run && (!image || changed))) continue;
+                if (image && pass == 0 && m.AllocationBase != image_at) image_at = m.AllocationBase, rewritten = brought(a) && unpacked(a);
+                if (!(m.Protect & kWritable) && !(run && (!image || changed)) && !(image && rewritten)) continue;
+                if (added(a)) continue;
                 if (image ? pass != 0 || !brought(a) : m.Type != kPrivate || pass != (run ? 1 : 2)) continue;
                 if (!pages(m.BaseAddress, m.BaseAddress + m.RegionSize, m, why, left)) whole_ = false;
             }
@@ -211,6 +229,15 @@ private:
         }
         return !windows || s->nt_path == process().image_path;
     }
+    // An image with code that was written since it was loaded: then its headers and constants are kept as well, to put it together again.
+    static bool unpacked(u64 base) {
+        auto& as = AddressSpace::get();
+        MemInfo m;
+        bool changed = false;
+        for (u64 a = base; as.query(a, m, &changed) && m.RegionSize && m.AllocationBase == base; a = m.BaseAddress + m.RegionSize)
+            if (m.State == 0x1000 && m.Protect & kExecutable && (changed || m.Protect & kWritable)) return true;
+        return false;
+    }
     bool own(u64 at) {
         auto s = AddressSpace::get().section_at(at);
         return s && s->nt_path == process().image_path;
@@ -255,6 +282,7 @@ private:
                 flush();
                 continue;
             }
+            if (why == kAtExit || why == kStopped) addresses(at, page, kPage, m.AllocationBase);
             if (body.size() + kPage > left) return flush(), false;
             if (body.empty()) p = {at, m.AllocationBase, now(), 0, m.Protect, m.Type, why};
             body.append(page, kPage);
@@ -317,10 +345,10 @@ public:
         const u32 count = kFunctions[which].arguments;
         const u64 sp = uc_sp(uc), slot = narrow_mode ? 4 : 8;
         u64 back = 0, a[6] = {};
-        if (!read(&back, sp, slot)) return false;
+        if (!peek(&back, sp, slot)) return false;
         for (u32 i = 0; i < count; ++i) {
             if (!narrow_mode && i < 4) a[i] = greg(uc, (const int[]){REG_RCX, REG_RDX, REG_R8, REG_R9}[i]);
-            else read(&a[i], sp + slot * (i + 1), slot);
+            else peek(&a[i], sp + slot * (i + 1), slot);
         }
         if (which == kScanBuffer || which == kNotify) a[2] = static_cast<u32>(a[2]);
         uc_result(uc) = answer(which, a, slot);
@@ -336,7 +364,7 @@ public:
         for (auto& [at, which] : places_) {
             auto s = AddressSpace::get().section_at(at);
             u8 now_there = 0xCC;
-            if (!s || !ours(narrow(s->nt_path)) || !read(&now_there, at, 1) || now_there == 0xCC) continue;
+            if (!s || !ours(narrow(s->nt_path)) || !peek(&now_there, at, 1) || now_there == 0xCC) continue;
             put(kChanged, {}, {}, {}, 0);
             return;
         }
@@ -364,14 +392,6 @@ private:
         };
         return ends("\\windows\\system32\\amsi.dll") || ends("\\windows\\syswow64\\amsi.dll");
     }
-    static bool read(void* to, u64 from, u64 size) {
-        const iovec mine{to, size}, there{reinterpret_cast<void*>(from), size};
-        return from && process_vm_readv(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
-    }
-    static bool write(u64 to, const void* from, u64 size) {
-        const iovec mine{const_cast<void*>(from), size}, there{reinterpret_cast<void*>(to), size};
-        return to && process_vm_writev(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
-    }
     // Text up to its zero, page by page, as it may end where the memory does.
     static std::string text(u64 from, u64 most, u64& full) {
         std::string out;
@@ -379,7 +399,7 @@ private:
         char part[4096];
         for (u64 at = from; at && full < 64u << 20;) {
             const u64 size = 4096 - (at & 4095);
-            if (at & 1 || !read(part, at, size)) break;
+            if (at & 1 || !peek(part, at, size)) break;
             u64 n = 0;
             while (n < size && (part[n] || part[n + 1])) n += 2;
             if (out.size() < most) out.append(part, std::min(n, most - out.size()));
@@ -395,10 +415,10 @@ private:
         if (which == kUninitialize || which == kClose) return 0;
         u32 magic = 0;
         u64 app_at = 0, full = 0;
-        const bool good = read(&magic, a[0], 4) && magic == kMagic && read(&app_at, a[0] + slot, slot) && app_at;
+        const bool good = peek(&magic, a[0], 4) && magic == kMagic && peek(&app_at, a[0] + slot, slot) && app_at;
         if (which == kOpen) {
             const u64 session = ++sessions_;
-            return good && write(a[1], &session, slot) ? 0 : kInvalid;
+            return good && poke(a[1], &session, slot) ? 0 : kInvalid;
         }
         // What it holds is kept even when the program spoiled the context, which is then told, as Windows does.
         const std::string app = text(app_at, kMostNames, full);
@@ -416,7 +436,7 @@ private:
         }
         if (full) put(which == kScanString ? kString : which == kNotify ? kOperation : kBuffer, app, name, body, full);
         const u32 nothing_found = 1;  // AMSI_RESULT_NOT_DETECTED
-        return good && full && write(result_at, &nothing_found, 4) ? 0 : kInvalid;
+        return good && full && poke(result_at, &nothing_found, 4) ? 0 : kInvalid;
     }
 
     // HAMSICONTEXT: the mark, the name of the program, something that is not null, the number of the session.
@@ -436,7 +456,7 @@ private:
         app.append(2, 0);
         u8 context[32] = {};
         std::memcpy(context, &kMagic, 4), std::memcpy(context + slot, &name_there, slot), std::memcpy(context + 2 * slot, &name_there, slot);
-        return write(name_there, app.data(), app.size()) && write(at, context, sizeof context) && write(to, &at, slot) ? 0 : kNoMemory;
+        return poke(name_there, app.data(), app.size()) && poke(at, context, sizeof context) && poke(to, &at, slot) ? 0 : kNoMemory;
     }
 
     void put(Kind kind, const std::string& app, const std::string& name, const std::string& body, u64 full) {
@@ -470,13 +490,14 @@ private:
     bool full_ = false;
 };
 
+void finish_all(Why why);
+
 // The guest's init makes this file when the time is over, and waits a little before it ends all.
 void* wait_for_stop(void*) {
     const char* path = std::getenv("SABLE_STOP");
     const timespec tenth{0, 100000000};
     while (::access(path, F_OK)) nanosleep(&tenth, nullptr);
-    Scans::get().finish();
-    Memory::get().finish(kStopped);
+    finish_all(kStopped);
     return nullptr;
 }
 
@@ -557,6 +578,23 @@ struct Observed {
         written = true;
     }
 };
+
+}  // namespace pn
+
+#include "apis.hpp"
+
+namespace pn {
+namespace {
+
+bool added(u64 at) { return Apis::get().mine(at); }
+void addresses(u64 page, const char* body, size_t size, u64 allocation) { Apis::get().addresses(page, body, size, allocation); }
+void finish_all(Why why) {
+    Scans::get().finish();
+    Memory::get().finish(why);
+    Apis::get().finish();
+}
+
+}  // namespace
 
 Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
     if (output() < 0 || (ssn & 0x1000) || !c.th) return;
@@ -659,7 +697,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             keep = c.arg(0) != 0;  // 0 only ends the other threads
             o->number("self", c.arg(0) == ~0ull);
             o->number("code", c.arg32(1));
-            if (keep && c.arg(0) == ~0ull) Scans::get().finish(), Memory::get().finish(kAtExit), o->write(0, false);  // it does not come back
+            if (keep && c.arg(0) == ~0ull) finish_all(kAtExit), o->write(0, false);  // it does not come back
             break;
         case What::Ioctl: {
             auto f = handles().get(c.arg(0));
@@ -742,7 +780,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             break;
         case What::Unmap:
             if ((keep = other(c.arg(0)))) o->text("address", hex(c.arg(1)));
-            else if (c.arg(0) == ~0ull) Memory::get().code(c.arg(1), 0, kFreed);  // a library that goes
+            else if (c.arg(0) == ~0ull) Memory::get().code(c.arg(1), 0, kFreed), Apis::get().unmapped(c.arg(1));  // a library that goes
             break;
         case What::StartThread:
             if (!(keep = other(c.arg(3)))) break;
@@ -820,11 +858,14 @@ void Observation::done(u32 status) {
     o_.reset();
 }
 
-void observe_image(const std::string& path, u64 base) { Scans::get().mapped(path, base); }
+void observe_image(const std::string& path, u64 base) {
+    Scans::get().mapped(path, base);
+    Apis::get().mapped(path, base);
+}
 
 bool observe_call(ucontext_t* uc) {
 #ifdef __x86_64__
-    return Scans::get().call(uc);
+    return Scans::get().call(uc) || Apis::get().call(uc);
 #else
     return false;
 #endif

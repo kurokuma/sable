@@ -7,7 +7,7 @@ const KINDS = [[/\.(exe|dll|sys|scr|com|cpl|ocx|msi)$/i, "プログラム"], [/\
 
 // 表示と突合せに使う、見慣れた形のパス
 const tidy = (path) => String(path ?? "").replace(/^\\\?\?\\/, "").replace(/^\\REGISTRY\\USER\\S-1-5-21-[\d-]+_Classes/i, "HKCU\\Software\\Classes")
-  .replace(/^\\REGISTRY\\USER\\S-1-5-21-[\d-]+/i, "HKCU").replace(/^\\REGISTRY\\MACHINE/i, "HKLM").replace(/^\\REGISTRY\\USER/i, "HKU").replace(/(?!^)\\+$/, "");
+  .replace(/^\\REGISTRY\\USER\\S-1-5-21-[\d-]+/i, "HKCU").replace(/^\\REGISTRY\\MACHINE/i, "HKLM").replace(/^\\REGISTRY\\USER/i, "HKU").replace(/^HKEY_CURRENT_USER/, "HKCU").replace(/^HKEY_LOCAL_MACHINE/, "HKLM").replace(/^HKEY_CLASSES_ROOT/, "HKCR").replace(/^HKEY_USERS/, "HKU").replace(/(?!^)\\+$/, "");
 
 function valueText(p) {
   const bytes = Uint8Array.from((p.data_hex ?? "").match(/../g) ?? [], (x) => parseInt(x, 16)), v = new DataView(bytes.buffer);

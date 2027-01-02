@@ -36,4 +36,6 @@ def test_signatures_use_observed_events(lab):
         assert set(got[rule].evidence_refs) <= ids
         assert [a.technique for a in report.attack_mapping if a.source_rule == rule] == [technique]
         # 記録していない呼出しに頼るルールは、該当なしと言わない
-        assert got["fixture_marker_mutex"].status == got["fixture_directory_listing"].status == "unknown"
+        assert got["fixture_directory_listing"].status == "unknown"
+        # CreateMutexWは記録しているので、欠落がなければ「呼んでいない」と言える
+        assert report.coverage["api"]["complete"] and got["fixture_marker_mutex"].status == "no_match"

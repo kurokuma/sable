@@ -13,6 +13,7 @@ bash packaging/setup.sh "$SABLE_HOME" packaging/requirements.lock || exit 1
 venv=$SABLE_HOME/venv
 export PATH=$venv/bin:$PATH PYTHONPATH=$root PYTHONDONTWRITEBYTECODE=1 SABLE_GUEST_DIR=$SABLE_HOME/guest
 export SABLE_CAPA_RULES=$SABLE_HOME/rules/capa SABLE_CAPE_RULES=$SABLE_HOME/rules/cape
+export SABLE_CAPE_SIGNATURES=$SABLE_HOME/rules/cape-signatures
 code=0
 step "隔離診断"
 python3 -m sable.cli runner-selftest || code=1

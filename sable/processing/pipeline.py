@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import re
 from bisect import bisect_right
 from collections.abc import Callable
@@ -12,8 +14,9 @@ from datetime import UTC, datetime
 from ipaddress import ip_address, ip_network
 from typing import Any
 
+from ..compatibility.cape import results
 from ..compatibility.cape.signatures import evaluate
-from ..core.fixtures import Network, sha256
+from ..core.fixtures import Network, file_type, sha256
 from ..core.models import (
     Artifact,
     AttackMapping,
@@ -30,10 +33,12 @@ from ..core.models import (
 )  # fmt: skip
 from ..plugins import cape
 from ..plugins.configs import PARSERS
-from . import behavior, debug, integrity, memory, suricata_scan
+from . import apis, behavior, debug, imports, integrity, memory, suricata_scan
 from .run import Outcome, analyze
 
 MAX_DEPTH = 2
+MAX_TABLES = 32
+MAX_ARGUMENTS = 24
 MAX_FAMILIES = 8
 HOST = re.compile(r"(?:[a-z][a-z0-9+.-]*://)?((?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?(?:/.*)?",
                   re.I | re.S)  # fmt: skip
@@ -60,6 +65,8 @@ class Result:
         self.memory: list[dict[str, Any]] = []
         self.debug: list[dict[str, Any]] = []
         self.scripts: list[dict[str, Any]] = []
+        self.imports: list[dict[str, Any]] = []
+        self.held: dict[int, dict[str, Any]] = {}
 
     def problem(self, component: str, o: Outcome) -> None:
         kind: Any = o.status if o.status in ("unsupported", "timeout", "limit") else "error"
@@ -547,6 +554,10 @@ def memory_dump(
             cape_configs(body, program, scan.result["matches"], r)
         else:
             r.problem("yara:program", scan)
+        if when in ("exit", "stopped") or when.startswith("injected:"):
+            rebuilt(job_id, address, when, body, found["pid"], r)
+    if x is not None:
+        tables(found["pid"], digest, memory.programs(data, found["pieces"]), r)
     method = "stored_dump" if x is None else "process_exit_snapshot"
     r.memory.append({"process_id": found["pid"], "sha256": digest, "complete": found["complete"],
                      "pieces": found["pieces"], "method": method, "synthetic": x is None})  # fmt: skip
@@ -556,6 +567,48 @@ def memory_dump(
         message = "メモリの記録が上限に達したか、途中で切れている"
         r.errors.append(Problem(component="memory", kind="limit", message=message))
     return bool(found["complete"])
+
+
+def rebuilt(job_id: str, address: int, when: str, body: bytes, pid: int, r: Result) -> None:
+    """メモリ上の並びのPEを、ファイルとして読める形に直す。関数の名前は、実行部品が番地を照合できたものだけを入れる。"""
+    owner = int(when.split(":")[1]) if ":" in when else pid
+    held = r.held.get(owner)
+    if not held:
+        return
+    inside = [h for h in held["held"] if address <= h[0] < address + len(body)]
+    o = analyze("imports", imports.pack(address, held["width"], inside, body))
+    if o.status != "ok":
+        r.problem(f"imports:0x{address:x}", o)
+        return
+    program = base64.b64decode(o.result.pop("program"))
+    if not o.result["functions"]:
+        return
+    parent, digest = sha256(body), sha256(program)
+    r.blobs.append(program)
+    r.artifacts.append(Artifact(job_id=job_id, sha256=digest, size=len(program), kind="extracted",
+                                name=f"program-0x{address:x}-rebuilt", parent_sha256=parent,
+                                method=f"memory:rebuilt:{when}",
+                                evidence_refs=[f"blob:{parent}@0+{len(body)}"]))  # fmt: skip
+    r.imports.append({"kind": "program", "process_id": owner, "address": f"0x{address:x}", "when": when,
+                      "sha256": digest, "source_sha256": parent, **_functions(o.result)})  # fmt: skip
+
+
+def _functions(found: dict[str, Any]) -> dict[str, Any]:
+    rows = [{"address": f"0x{a:x}", "library": library, "function": name} for a, library, name in found["functions"]]
+    return found | {"functions": rows}
+
+
+def tables(pid: int, digest: str, programs: list[tuple[int, str, bytes]], r: Result) -> None:
+    held = r.held.get(pid)
+    if not held:
+        return
+    mine = [e for e in r.events if e.origin is Origin.direct_api and e.subject.process_id == pid]
+    asked = {str(e.parameters["FunctionName"]) for e in mine if "FunctionName" in e.parameters}
+    inside = [(a, a + len(b)) for a, _, b in programs]
+    for group in imports.tables(held["held"], held["width"], asked, inside)[:MAX_TABLES]:
+        r.imports.append({"kind": "table", "process_id": pid, "address": f"0x{group[0][0]:x}", "when": "exit",
+                          "source_sha256": digest, "resolved": len(group),
+                          **_functions({"functions": group})})  # fmt: skip
 
 
 def memories(job_id: str, x: ExecutionResult, r: Result) -> None:
@@ -745,9 +798,151 @@ def signatures(r: Result) -> None:
         return
     available: set[str] = {"direct_nt", "runner"} | ({"memory"} if r.coverage["memory"]["count"] else set())
     mine = [e for e in r.events if not e.parameters.get("background")]
-    matches, attack = evaluate(mine, available, not seen["complete"], frozenset(behavior.CALLS))
+    recorded = frozenset(behavior.CALLS)
+    if r.coverage["api"]["processes"]:
+        available.add("direct_api")
+        recorded |= apis.CALLS.keys()
+    matches, attack = evaluate(mine, available, not seen["complete"] or not r.coverage["api"]["received_all"], recorded)
     r.matches += matches
     r.attack += attack
+
+
+def calls(job_id: str, x: ExecutionResult, r: Result) -> None:
+    """プログラムがWindowsのDLLの関数を呼んだ記録。Windows自身が中で呼んだものは、初めから含まない。"""
+    others = set(r.coverage.get("observation", {}).get("background", {}).get("processes", []))
+    cover = r.coverage["api"] = {
+        "count": 0, "processes": 0, "complete": False, "received_all": False, "functions": len(apis.CALLS),
+        "scope": "プログラム自身のコードから、記録の対象の関数を呼んだもの。"
+                 "一つの関数につき、1プロセス256回（一部は1024回）まで",
+    }  # fmt: skip
+    if not x.apis:
+        return
+    o = analyze("apis", x.apis)
+    if o.status != "ok":
+        r.problem("apis", o)
+        return
+    found = o.result
+    processes = {int(p): v for p, v in found["processes"].items() if int(p) not in others}
+    r.held = processes
+    record = sha256(x.apis)
+    r.blobs.append(x.apis)
+    r.artifacts.append(Artifact(job_id=job_id, sha256=record, size=len(x.apis), kind="apis", name="apis",
+                                method="guest_channel", basis=Basis.observed))  # fmt: skip
+    started = {e.subject.process_id: e for e in r.events if e.action == "process_start"}
+    received = not (found["malformed"] or found["missing"] or found["omitted"] or "apis" in x.cut)
+    for c in found["calls"]:
+        if c["pid"] in others:
+            continue
+        given = dict(list(c["arguments"].items())[:MAX_ARGUMENTS])
+        start = started.get(c["pid"])
+        try:
+            r.events.append(Event(
+                job_id=job_id, seq=0, monotonic_ns=c["ns"], timestamp_utc=guest_time(x, c["ns"]),
+                origin=Origin.direct_api, category=apis.CALLS[c["api"]][0], action=c["api"], outcome=c["outcome"],  # type: ignore[arg-type]
+                subject=Subject(process_id=c["pid"], thread_id=c["tid"],
+                                process_name=start.subject.process_name if start else None,
+                                parent_ref=start.subject.parent_ref if start else None),
+                parameters=given | {"library": c["dll"], "caller": c["from"]}
+                | ({"from_memory": True} if c["memory"] else {}) 
+                | ({"return": c["return"], "elapsed_ns": c["elapsed"]} if "return" in c else {}),
+                evidence_refs=[f"blob:{record}@{c['at'][0]}+{c['at'][1]}"],
+                observed_or_inferred=Basis.observed, backend="sable-runtime",
+                coverage="full" if received else "partial",
+            ))  # fmt: skip
+        except ValueError as e:
+            received = False
+            r.errors.append(Problem(component="apis", kind="error", message=f"不正なイベント: {e}"[:1000]))
+            continue
+        cover["count"] += 1
+    r.events.sort(key=lambda e: e.monotonic_ns or 0)
+    cut = sorted({name for p in processes.values() for name in p["limited"]})
+    ended = all(p["ended"] for p in processes.values())
+    cover |= {
+        "processes": len(processes), "received_all": received, "complete": received and ended and not cut,
+        "reached_limit": cut, "not_ended": sum(not p["ended"] for p in processes.values()),
+        "overwritten": sum(p["gone"] for p in processes.values()), "missing": found["missing"],
+        "malformed": found["malformed"], "omitted": found["omitted"],
+    }  # fmt: skip
+    if not received:
+        r.errors.append(Problem(component="apis", kind="limit", message="Win32 APIの記録に欠落がある"))
+
+
+def _rule_names(digest: str, r: Result) -> dict[str, list[dict[str, Any]]]:
+    mine = [
+        m for m in r.matches if m.engine == "yara" and any(ref.startswith(f"blob:{digest}@") for ref in m.evidence_refs)
+    ]
+    return {kind: [{"name": m.rule, "meta": {"description": m.description}, "strings": []} for m in mine
+                   if m.description.startswith("CAPE: ") == (kind == "cape_yara")]
+            for kind in ("yara", "cape_yara")}  # fmt: skip
+
+
+def _pe_kind(pe: dict[str, Any]) -> str:
+    wide, view = (
+        pe.get("machine") == "x64",
+        {2: "GUI", 3: "console", 1: "native"}.get(pe.get("subsystem", 0), "unknown"),
+    )
+    kind = ("DLL) (" if pe.get("library_entry") or pe.get("exports") else "") + view
+    return f"PE32{'+' if wide else ''} executable ({kind}) {'x86-64' if wide else 'Intel 80386'}, for MS Windows"
+
+
+def cape_signatures(job_id: str, name: str, data: bytes, r: Result) -> None:
+    """導入時に取得したCAPEの挙動シグネチャ。足りない記録があるものは、該当なしとせず、判断できないとする。"""
+    seen = r.coverage.get("observation", {})
+    if "observed_calls" not in seen or not r.coverage["api"]["processes"]:
+        return
+    if "SABLE_CAPE_SIGNATURES" not in os.environ:
+        r.coverage["cape_signatures"] = {"status": "not_installed"}
+        return
+    digest = sha256(data)
+    target: dict[str, Any] = {
+        "name": name, "path": name, "size": len(data), "sha256": digest,
+        "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+        "sha1": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
+        "type": _pe_kind(r.static["pe"]) if r.static.get("pe") else "data",
+        "strings": [s["value"] for s in (r.static.get("strings") or {}).get("strings", [])], **_rule_names(digest, r),
+    }  # fmt: skip
+
+    bodies = {sha256(b): b for b in r.blobs}
+
+    def sums(digest: str) -> dict[str, str]:
+        body = bodies.get(digest)
+        return {} if body is None else {n: hashlib.new(n, body, usedforsecurity=False).hexdigest()
+                                        for n in ("md5", "sha1")}  # fmt: skip
+
+    def files(*kinds: str) -> list[dict[str, Any]]:
+        return [{"name": [a.name.rsplit("\\", 1)[-1]], "path": a.name, "guest_paths": [a.name],
+                 "size": a.size, "type": "", "sha256": a.sha256, **sums(a.sha256), **_rule_names(a.sha256, r)}
+                for a in r.artifacts if a.kind in kinds]  # fmt: skip
+
+    complete = bool(seen["complete"] and r.coverage["api"]["complete"])
+    given = results.build(
+        r.events, r.network, target, file_type(data, name), job_id, files("extracted"), files("dropped")
+    )
+    o = analyze("cape_signatures", json.dumps({"results": given, "complete": complete}).encode())
+    if o.status != "ok":
+        r.coverage["cape_signatures"] = {"status": o.status}
+        r.problem("cape_signatures", o)
+        return
+    found = o.result
+    known = {e.event_id for e in r.events}
+    for m in found["matches"]:
+        refs = [f"event:{i}" for i in dict.fromkeys(m["events"]) if i in known][:32]
+        detail = "、".join(m["details"])[:800]
+        text = m["description"] + (f"（{detail}）" if detail else "")
+        attack = [t for t in m["ttps"] if re.fullmatch(r"T\d{4}(\.\d{3})?", t)]
+        r.matches.append(RuleMatch(engine="cape", rule=m["name"], evidence_refs=refs, attack=attack,
+                                   description=text))  # fmt: skip
+        condition = "CAPEのシグネチャの一致による候補。攻撃行動の確認ではない"
+        r.attack += [AttackMapping(technique=t, source_rule=m["name"], evidence_refs=refs, synthetic=False,
+                                   condition=condition) for t in attack if refs]  # fmt: skip
+    r.coverage["cape_signatures"] = {
+        "status": "ok", "revision": found["revision"], "loaded": found["loaded"], "match": len(found["matches"]),
+        "no_match": len(found["no_match"]), "unknown": found["unknown"], "not_loaded": found["failed"],
+    }  # fmt: skip
+    r.engines["cape_signatures"] = found["revision"][:12]
+    if found["failed"]:
+        r.errors.append(Problem(component="cape_signatures", kind="error", message="読み込めないシグネチャがある: "
+                                + "、".join(found["failed"])[:900]))  # fmt: skip
 
 
 def observe(job_id: str, x: ExecutionResult, r: Result, network: Network = "none") -> None:

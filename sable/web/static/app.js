@@ -36,7 +36,7 @@ const GROUPS = { "すべて": () => true, "進行中": (j) => active(j), "完了
   "一部のみ": (j) => ["partial", "timed_out", "cancelled"].includes(j.state), "失敗・拒否": (j) => ["failed", "rejected"].includes(j.state) };
 const SOURCES = { fixture: "登録済み", upload: "アップロード", archive: "暗号化ZIP", url: "URL" };
 const PROFILES = { static: "静的解析", standard: "VMで実行", diagnostic: "VMで実行（デバッガ観測）" };
-const CATEGORIES = { process: "プロセス", file: "ファイル", registry: "レジストリ", network: "通信", memory: "メモリ", debug: "デバッガ", runner: "実行基盤" };
+const CATEGORIES = { process: "プロセス", file: "ファイル", registry: "レジストリ", network: "通信", memory: "メモリ", debug: "デバッガ", runner: "実行基盤", system: "システム", ipc: "プロセス間の合図と共有", thread: "スレッド" };
 const WORDS = { start: "開始", evaluate: "スクリプトの実行", create: "作成", terminate: "終了", open: "開く", read: "読込み", write: "書込み", delete: "削除",
   undelete: "削除の取消し", rename: "改名", resize: "サイズ変更", overwrite: "上書き", supersede: "置換え", set_value: "値の設定",
   open_process: "ほかのプロセスを開く", write_process: "ほかのプロセスへの書込み", allocate_in_process: "ほかのプロセスでの領域確保",
@@ -46,7 +46,8 @@ const WORDS = { start: "開始", evaluate: "スクリプトの実行", create: "
   query_value: "値の参照", delete_value: "値の削除", delete_key: "キーの削除", bind: "待受け準備", connect: "接続", send: "送信",
   receive: "受信", send_to: "送信", receive_from: "受信", keep: "保存", set_point: "観測点の設置", point: "観測点に到達" };
 const OUTCOMES = { success: "成功", denied: "拒否", failed: "失敗", unobserved: "未観測", unknown: "未確定" };
-const ENGINES = { yara: "YARA", capa: "capa", signature: "シグネチャ", suricata: "Suricata" };
+const ENGINES = { yara: "YARA", capa: "capa", signature: "シグネチャ", cape: "CAPEのシグネチャ", suricata: "Suricata" };
+const LAYERS = { system: "操作（システムコールなど）", api: "Win32 APIの呼出し", "": "両方" };
 const QUIET = new Set(["open", "read", "query_value", "bind", "open_process", "resume_process"]);
 const LIMIT = 500;
 
@@ -277,11 +278,22 @@ $("more").onclick = guard(async () => { wanted += 50; await list(); });
 let current = null, ix = null, film = { urls: [], timer: 0, number: 1 };
 
 const time = (ns) => ix.at(ns);
-const contentOf = (p) => p.text ?? p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
+// Win32 APIの記録。対象らしい引数を一つ選び、残りは内容の欄に並べる
+const isApi = (e) => e.origin === "direct_api";
+const ASIDE = new Set(["library", "caller", "return", "from_memory", "elapsed_ns"]);
+const SUBJECTS = ["CommandLine", "CmdLine", "Command", "FilePath", "ExistingFileName", "FileName", "DirectoryName", "HandleName", "ServiceName", "MutexName", "FunctionName", "Url", "URL", "ServerName", "NodeName", "ip", "ApplicationName", "ProcessName", "Name"];
+function subjectOf(p) {
+  if (p.Registry !== undefined) return [["Registry", "SubKey", "ValueName"], [tidy(p.Registry), p.SubKey].filter(Boolean).join("\\") + (p.ValueName === undefined ? "" : ` [${p.ValueName || "既定"}]`)];
+  if (p.FunctionName) return [["FunctionName", "ModuleName"], [p.ModuleName, p.FunctionName].filter(Boolean).join(" ")];
+  if (p.ip) return [["ip", "port"], `${p.ip}:${p.port ?? ""}`];
+  const key = SUBJECTS.find((k) => p[k]);
+  return key ? [[key], tidy(p[key])] : [[], ""];
+}
+const contentOf = (p) => p.library !== undefined ? Object.entries(p).filter(([k]) => !ASIDE.has(k) && !subjectOf(p)[0].includes(k)).map(([k, v]) => `${k}=${v}`).join("  ") : p.text ?? p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
   (p.operation === "keep" ? `${size(p.size)} ${p.protect}` : ""));
-const targetOf = (p) => (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? (p.operation === "evaluate" ? p.name || p.host : p.path) ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
+const targetOf = (p) => p.library !== undefined ? subjectOf(p)[1] : (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? (p.operation === "evaluate" ? p.name || p.host : p.path) ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
 const verb = (e) => WORDS[e.parameters.operation] ?? ({ guest_start: "VM開始", guest_stop: "VM終了", debug_point_set: "観測点の設置", debug_point: "観測点に到達", yara_match: "ルールに一致" })[e.action] ?? e.action.replace(/^(\w+)_flow$/, (_, p) => `${p.toUpperCase()}の通信`);
-const loud = (e) => !QUIET.has(e.parameters.operation);
+const loud = (e) => !isApi(e) && !QUIET.has(e.parameters.operation);
 
 const TABS = {
   overview: ["概要", () => null, overview],
@@ -313,25 +325,41 @@ function overview(r) {
   return h("div", { className: "stack" },
     x && h("section", { className: "tiles" },
       tile("プロセス", "process", mine.filter((e) => e.action === "process_start").length, open("processes")),
-      kind("ファイル操作", "file"), kind("レジストリ操作", "registry"), tile("通信", "network", r.network.filter((f) => !f.relay).length, open("network")),
+      tile("APIの呼出し", "code", mine.filter(isApi).length, () => explore({ layer: "api" })), kind("ファイル操作", "file"), kind("レジストリ操作", "registry"), tile("通信", "network", r.network.filter((f) => !f.relay).length, open("network")),
       tile("画面", "screen", r.screenshots.length, open("screens")), tile("保存ファイル", "file", saved(r).length, open("files")), tile("抽出した設定", "config", found(r).length, open("intel"))),
     x && panel("いつ、何をしたか", timeline(ix, mine.filter(loud), { onpick: (c, from, to) => explore({ kinds: c ? [c] : [], from, to }) })),
     x && autoruns(r), x && panel("プロセスツリー", processTree(ix, { onpick: showProcess, onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
     h("div", { className: "cards" }, panel(`検出したもの（${hits.length}）`, hits.length ? h("ul", { className: "list" }, hits.slice(0, 30).map((m) => h("li", {},
       ix.rules.has(m.rule) ? h("button", { type: "button", className: "link", title: "根拠の記録を見る", onclick: () => explore({ rule: m.rule, changes: false }) }, m.rule) : m.rule,
       h("small", {}, [ENGINES[m.engine], m.description, m.attack.join("、"), m.synthetic && "試験用ルール"].filter(Boolean).join(" · "))))) :
-      empty("一致したルールはありません"), h("p", { className: "note" }, "良性・悪性の判定はしていません。")),
+      empty("一致したルールはありません"), h("p", { className: "note" }, "良性・悪性の判定はしていません。", capeNote(r))),
     r.attack_mapping.length ? panel("ATT&CKの候補", attackMap(r.attack_mapping, (rule) => explore({ rule, changes: false }), ix.rules)) : null,
     r.screenshots.length ? panel("最後の画面", lastShot(r)) : null,
     panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["種類", r.job.file_type], ["投入元", SOURCES[r.job.source]],
       ["取得元", r.sample.origin], ["スクリプトの起動", x?.script && `${x.script.host}に渡した`], ["引数", x?.requested?.arguments], ["実行時間の上限", x?.requested && `${x.requested.seconds}秒`], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
+      ["Win32 APIの記録", x && apiNote(r)],
       ["記録の突合せ", check && { consistent: "食い違いなし", incomplete: "記録が途中までなので、一部だけ確認", inconsistent: `食い違いあり\n${check.findings.join("\n")}` }[check.status]],
-      ["対象外", x && "Win32 APIの呼出し、主要なもの以外のシステムコール"], ["Windows", x && r.environment.windows_build]]),
+      ["対象外", x && "表にないWin32 API、主要なもの以外のシステムコール"], ["Windows", x && r.environment.windows_build]]),
     x && !r.fixture_mode && h("p", { className: "note" }, "検体はVM内の記録を偽造できます。食い違いが見つからないことは、記録が本物である証拠にはなりません。")),
     r.errors.length ? panel("制約と問題", h("ul", { className: "list" }, r.errors.map((e) =>
       h("li", {}, e.message, h("small", {}, `${e.component} · ${e.kind === "unsupported" ? "未対応" : e.kind}`))))) : null));
+}
+
+const cut = (list, n = 12) => list.slice(0, n).join("、") + (list.length > n ? ` ほか${list.length - n}件` : "");
+function apiNote(r) {
+  const c = r.coverage.api;
+  if (!c?.processes) return "なし";
+  const lost = [!c.received_all && "受け取れなかった行がある", c.reached_limit.length && `上限に達した関数: ${cut(c.reached_limit)}`, c.not_ended && `途中で止まったプロセス${c.not_ended}件`, c.overwritten && `途中で書き換わった観測箇所${c.overwritten}か所`].filter(Boolean);
+  return `${c.count}件（対象の関数${c.functions}種）${lost.length ? `\n${lost.join("\n")}` : "、欠落なし"}`;
+}
+function capeNote(r) {
+  const c = r.coverage.cape_signatures;
+  if (!c) return "";
+  if (c.status !== "ok") return c.status === "not_installed" ? " CAPEのシグネチャは入っていません。" : " CAPEのシグネチャの評価は終わりませんでした。";
+  return h("details", {}, h("summary", {}, `CAPEのシグネチャ${c.loaded}件: 一致${c.match}、該当なし${c.no_match}、判断できない${Object.keys(c.unknown).length}`),
+    table([["シグネチャ", (x) => mono(x[0])], ["判断できない理由", (x) => x[1]]], Object.entries(c.unknown)));
 }
 
 function lastShot(r) {
@@ -366,6 +394,7 @@ function details(r, p) {
       ["開始", p.start === null ? "記録なし" : seconds(p.start)], ["終了", p.stop === null ? "記録なし（止められたか、動き続けた）" : `${seconds(p.stop)}、終了コード ${p.code ?? "不明"}`]]),
     part("検出", [...p.rules], (x) => h("button", { type: "button", className: "link", onclick: () => explore({ rule: x, pid: p.pid, changes: false }) }, x)),
     part("起動に失敗したもの", p.failed, (x) => mono(x)),
+    p.calls > 0 && h("button", { type: "button", onclick: () => explore({ pid: p.pid, layer: "api" }) }, `Win32 APIの呼出しを見る（${p.calls.toLocaleString("ja-JP")}件）`),
     part("スクリプト", r.scripts.filter((s) => s.process_id === p.pid), (s) => h("button", { type: "button", className: "link mono", onclick: open("scripts") }, (s.text ?? "（プログラム）").slice(0, 160))),
     part("通信", flows, (f) => [`${f.protocol.toUpperCase()} ${names.get(f.destination) ?? f.destination}:${f.destination_port}`, h("small", {}, `送信 ${size(f.sent_bytes)}、受信 ${size(f.received_bytes)}`)]),
     changedBy(p.pid, "file", "ファイルの変更"), changedBy(p.pid, "registry", "レジストリの変更"),
@@ -431,10 +460,10 @@ function screens(r) {
 }
 
 // ---- 挙動の絞り込み
-const CLEAR = { word: "", kinds: [], pid: null, operation: "", outcome: "", rule: "", changes: true, services: false, from: null, to: null, grouped: false };
+const CLEAR = { layer: "system", word: "", kinds: [], pid: null, operation: "", outcome: "", rule: "", changes: true, services: false, from: null, to: null, grouped: false };
 const view = { ...CLEAR };
 function explore(filter) {
-  Object.assign(view, CLEAR, filter);
+  Object.assign(view, CLEAR, { layer: filter.rule || filter.word ? "" : "system" }, filter);
   if (location.hash.endsWith("/behavior")) draw("behavior"); else open("behavior")();
 }
 
@@ -454,7 +483,7 @@ function matches(e, skip = {}) {
   const ms = e.monotonic_ns === null ? null : ix.at(e.monotonic_ns);
   return (skip.kinds || !view.kinds.length || view.kinds.includes(e.category)) && (view.pid === null || e.subject.process_id === view.pid) &&
     (!view.operation || verb(e) === view.operation) && (!view.outcome || e.outcome === view.outcome) && (!view.rule || (view.rule === "*" ? ix.flagged.has(e.event_id) : ix.rules.get(view.rule)?.has(e.event_id))) &&
-    (!view.changes || loud(e)) && (view.services || !e.parameters.background) &&
+    (!view.layer || isApi(e) === (view.layer === "api")) && (!view.changes || isApi(e) || loud(e)) && (view.services || !e.parameters.background) &&
     (skip.time || view.from === null || (ms !== null && ms >= view.from && ms <= view.to)) &&
     wordsOf(view.word).every((t) => (t.pid === null ? textOf(e).includes(t.body) : e.subject.process_id === t.pid) !== t.no);
 }
@@ -491,16 +520,17 @@ function behavior(r) {
     const wide = r.behavior.filter((e) => matches(e, { kinds: true }));
     chips.replaceChildren(...[...new Set(r.behavior.map((e) => e.category))].map((c) => pressed(h("button", { type: "button", onclick: () => set({ kinds: view.kinds.includes(c) ? view.kinds.filter((k) => k !== c) : [...view.kinds, c] }) },
       ICONS[c] && icon(c), CATEGORIES[c] ?? c, h("small", {}, wide.filter((e) => e.category === c).length)), view.kinds.includes(c))));
-    const operations = [...new Set(r.behavior.filter((e) => !view.kinds.length || view.kinds.includes(e.category)).map(verb))].sort();
+    const operations = [...new Set(r.behavior.filter((e) => (!view.layer || isApi(e) === (view.layer === "api")) && (!view.kinds.length || view.kinds.includes(e.category))).map(verb))].sort();
     if (view.operation && !operations.includes(view.operation)) return set({ operation: "" });
     selects.replaceChildren(
+      choice("記録", view.layer, Object.entries(LAYERS), (v) => set({ layer: v, operation: "" })),
       choice("プロセス", view.pid ?? "", [["", "すべてのプロセス"], ...names.filter((p) => view.services || !p.service).map((p) => [p.pid, `${p.name}（${p.pid}）`])], (v) => set({ pid: v === "" ? null : Number(v) })),
       choice("操作", view.operation, [["", "すべての操作"], ...operations.map((o) => [o, o])], (v) => set({ operation: v })),
       choice("結果", view.outcome, [["", "すべての結果"], ...[...new Set(r.behavior.map((e) => e.outcome))].map((o) => [o, OUTCOMES[o] ?? o])], (v) => set({ outcome: v })),
-      choice("検出", view.rule, [["", "検出で絞らない"], ...(ix.rules.size ? [["*", "検出の根拠だけ"]] : []), ...[...ix.rules.keys()].map((k) => [k, k])], (v) => set({ rule: v, changes: !v && view.changes })),
+      choice("検出", view.rule, [["", "検出で絞らない"], ...(ix.rules.size ? [["*", "検出の根拠だけ"]] : []), ...[...ix.rules.keys()].map((k) => [k, k])], (v) => set({ rule: v, changes: !v && view.changes, layer: v ? "" : view.layer })),
       check("changes", "読み取りと参照を隠す"), check("services", "Windowsのサービスも表示"), check("grouped", "同じ操作をまとめる"));
     const p = ix.processes.get(view.pid);
-    const tags = [view.word && [`「${view.word}」`, { word: "" }], view.pid !== null && [`${p?.name || "プロセス"}（${view.pid}）`, { pid: null }], view.operation && [view.operation, { operation: "" }],
+    const tags = [view.layer === "api" && [LAYERS.api, { layer: "system" }], view.word && [`「${view.word}」`, { word: "" }], view.pid !== null && [`${p?.name || "プロセス"}（${view.pid}）`, { pid: null }], view.operation && [view.operation, { operation: "" }],
       view.outcome && [OUTCOMES[view.outcome] ?? view.outcome, { outcome: "" }], view.rule && [view.rule === "*" ? "検出の根拠" : view.rule, { rule: "" }], view.from !== null && [`${seconds(view.from)} 〜 ${seconds(view.to)}`, { from: null, to: null }],
       ...view.kinds.map((k) => [CATEGORIES[k] ?? k, { kinds: view.kinds.filter((x) => x !== k) }])].filter(Boolean);
     active_.replaceChildren(...tags.map(([text, off]) => h("button", { type: "button", title: "この条件を外す", onclick: () => { set(off); if ("word" in off) word.value = ""; } }, text, " ×")),
@@ -646,6 +676,9 @@ function scripts(r) {
 function memory(r) {
   if (!r.memory.length) return empty(r.execution ? "保存できたメモリはありません。ほかのプロセスに強制終了されたものは残らないことがあります" : "メモリの記録はありません");
   return h("div", { className: "stack" }, h("p", { className: "note" }, "プロセスが終わる時と時間切れの時に加え、書き込んだ内容を実行可能に変えた時、実行可能な領域を解放する時に写したものです。"),
+    r.imports.length > 0 && panel("復元したインポート情報", h("p", { className: "note" }, "メモリに残っていた番地を、読み込まれていたDLLの関数と照合したものです。プログラムには、解析ツールで読めるようインポート表を書き足しています。"),
+      r.imports.map((i) => h("details", {}, h("summary", {}, `${i.kind === "program" ? "プログラム" : "プログラムの外の番地の表"} ${i.address}`, h("small", {}, ` PID ${i.process_id}、関数${i.functions.length}件${i.kind === "program" && !i.table_written ? "、表は書き足せなかった" : ""}`)),
+        table([["番地", (f) => mono(f.address), "w"], ["DLL", (f) => f.library, "w"], ["関数", (f) => mono(f.function)]], i.functions)))),
     r.memory.map((m) => [h("h2", {}, `PID ${m.process_id}${m.complete ? "" : "（途中まで）"}`), table([
       ["番地", (p) => mono("0x" + p.address.toString(16)), "w"], ["大きさ", (p) => size(p.size), "n"], ["保護", (p) => mono(p.protect), "w"],
       ["種類", (p) => p.image ? "実行ファイルの領域" : "確保したメモリ"],
@@ -778,7 +811,7 @@ async function report(id, tab) {
 }
 
 // ---- 比較
-const SECTIONS = { file: "ファイル", config: "抽出した設定", rules: "一致したルール", iocs: "IOCの候補", behavior: "挙動（回数）", files: "取り出したファイル", imports: "インポート" };
+const SECTIONS = { file: "ファイル", config: "抽出した設定", rules: "一致したルール", iocs: "IOCの候補", behavior: "挙動（回数）", apis: "Win32 API（回数）", files: "取り出したファイル", imports: "インポート" };
 const recorded = (x) => Object.entries(x.basis).map(([k, n]) => `${{ observed: "実行中に観測", derived: "記録から導出", synthetic: "保存済みの記録を再生", inferred: "推定" }[k] ?? k} ${n}件`).join("、") || (x.executed ? "なし" : "なし（実行していない）");
 async function differences(ids) {
   const [d, s] = await Promise.all([post("/compare", { job_ids: ids }), post("/similar", { job_ids: [...new Set(ids)] })]);

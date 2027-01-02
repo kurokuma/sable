@@ -315,3 +315,14 @@ fixtures:
     expected:
       exit_code: 0
       cleanup: vm_destroyed
+  - fixture_id: F28
+    name: rewritten_image
+    fixture_kind: benign_pe
+    source: [src/common/fixture.h, src/F28_rewritten_image/main.c, src/F08_data_transform/data.h]
+    arches: [x64, x86, arm64]
+    profiles: [static, standard]
+    limits: {wall_timeout_seconds: 30}
+    expected:
+      exit_code: 0
+      stdout: "SABLE_F28_OK\r\n"
+      cleanup: vm_destroyed

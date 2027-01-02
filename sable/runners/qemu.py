@@ -114,6 +114,7 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
             Kind.FILES,
             Kind.MEMORY,
             Kind.SCRIPTS,
+            Kind.APIS,
         )
     }
     clocks: list[tuple[int, int, int]] = []
@@ -230,6 +231,7 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
         stderr=bytes(sinks[Kind.STDERR]), trace=bytes(sinks[Kind.TRACE]),
         events=bytes(sinks[Kind.EVENTS]), pcap=bytes(sinks[Kind.PCAP]), screen=bytes(sinks[Kind.SCREEN]),
         files=bytes(sinks[Kind.FILES]), memory=bytes(sinks[Kind.MEMORY]), scripts=bytes(sinks[Kind.SCRIPTS]),
+        apis=bytes(sinks[Kind.APIS]),
         clock_start=clocks[0][:2] if clocks else None, clock_end=clocks[1][:2] if len(clocks) > 1 else None,
         packets_lost=clocks[-1][2] if clocks else 0, truncated=dropped > 0,
         dropped_frames=dropped, cut=cut, vm_start_ms=vm_start_ms, metrics=metrics, cleanup=cleanup,

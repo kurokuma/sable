@@ -2,3 +2,4 @@
 !packaging/requirements*.lock
 !runners/linux/guest
 !runtime
+!sable/compatibility/cape/allowlist.json

@@ -4,9 +4,10 @@
 const ICONS = {
   process: "M3 5h18v14H3zM3 9h18M7 13l2 1.5L7 16M12 16h4", file: "M6 3h8l4 4v14H6zM14 3v4h4", registry: "M4 4h7v7H4zM13 13h7v7h-7zM13 4h7v7h-7zM4 13h7v7H4z",
   network: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18", memory: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
+  code: "M9 7l-5 5l5 5M15 7l5 5l-5 5", system: "M4 5h16v10H4zM9 19h6M12 15v4", ipc: "M4 8h13l-3-3M20 16H7l3 3",
   debug: "M12 4v16M4 12h16M12 7a5 5 0 1 0 0 10a5 5 0 0 0 0-10", screen: "M3 5h18v12H3zM8 21h8", config: "M5 7h14M5 12h14M5 17h9", alert: "M12 4l9 16H3zM12 10v4M12 17v.5",
 };
-const LANES = ["process", "file", "registry", "network", "memory", "debug"];
+const LANES = ["process", "file", "registry", "network", "memory", "system", "ipc", "debug"];
 const BINS = 60;
 
 function svg(tag, attrs, ...children) {
@@ -76,7 +77,8 @@ function indexOf(r) {
     if (e.action === "process_start") Object.assign(p, { start: at(e.monotonic_ns), command: e.parameters.command || p.command, path: e.parameters.path || p.path, service: !!e.parameters.background });
     if (e.monotonic_ns !== null) p.last = Math.max(p.last, at(e.monotonic_ns));
     if (e.parameters.operation === "terminate" && e.parameters.self) Object.assign(p, { stop: at(e.monotonic_ns), code: e.parameters.code ?? null });
-    if (!QUIET.has(e.parameters.operation)) p.counts[e.category] = (p.counts[e.category] ?? 0) + 1;
+    if (e.origin === "direct_api") p.calls = (p.calls ?? 0) + 1; // 同じ操作のシステムコールが別にあるので、件数には足さない
+    else if (!QUIET.has(e.parameters.operation)) p.counts[e.category] = (p.counts[e.category] ?? 0) + 1;
     for (const rule of flagged.get(e.event_id) ?? []) p.rules.add(rule);
     const q = e.parameters, child = processes.get(q.process);
     // 子を起動するときは、動き出す前の子へ必ず引数などを書く。実行できる領域の確保や、スレッドの操作などは含めない

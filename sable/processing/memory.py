@@ -67,7 +67,10 @@ def run(data: bytes, _: list[str]) -> dict[str, Any]:
 
 
 def programs(data: bytes, pieces: list[dict[str, Any]]) -> list[tuple[int, str, bytes]]:
-    """確保した領域に置かれたPEを、空のページを0で埋めて一つに戻す。(番地, 時点, メモリ上の並びのままの内容)"""
+    """確保した領域に置かれたPEと、自分を書き換えたPEを、空のページを0で埋めて一つに戻す。
+
+    (番地, 時点, メモリ上の並びのままの内容)を返す。
+    """
     groups: dict[tuple[int, str], list[dict[str, Any]]] = {}
     start: dict[str, Any] = {}
     for p in sorted((p for p in pieces if "target" in p), key=lambda p: (p["target"], p["address"])):
@@ -77,7 +80,8 @@ def programs(data: bytes, pieces: list[dict[str, Any]]) -> list[tuple[int, str, 
             start = p
         groups.setdefault((start["address"], f"injected:{p['target']}"), []).append(p)
     for p in pieces:
-        if not p["image"] and "target" not in p:
+        # ファイルから読み込まれたもののうち、先頭から残っているのは、動いてからコードが書き換えられたものだけ
+        if "target" not in p:
             groups.setdefault((p["allocation"], p["when"]), []).append(p)
     out: list[tuple[int, str, bytes]] = []
     for (_, when), parts in groups.items():

@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from ..core.models import Basis, Report
+from ..core.models import Basis, Origin, Report
 
 MIN_REPORTS, MAX_REPORTS, MAX_ROWS, MAX_REFS = 2, 5, 1000, 8
 CONFIG_FIELDS = ("family_candidate", "CNCs", "campaign", "botnet", "version", "mutex", "user_agent", "build")
@@ -93,7 +93,7 @@ def behavior_counts(r: Report) -> Found:
     counts: dict[str, int] = {}
     refs: dict[str, list[str]] = {}
     for e in r.behavior:
-        if e.category == "runner":
+        if e.category == "runner" or e.origin is Origin.direct_api:
             continue
         p = e.parameters
         where = next((str(p[k]) for k in ("path", "address", "point", "name", "key", "destination") if p.get(k)), "")
@@ -113,6 +113,22 @@ def _behavior(r: Report) -> tuple[Found, bool]:
     return behavior_counts(r), _observed(r)
 
 
+def _apis(r: Report) -> tuple[Found, bool]:
+    """Win32 APIごとの呼出しの回数。引数は実行ごとに変わるので比べない。"""
+    found: Found = {}
+    for name, rows in _by_name(r).items():
+        _add(found, name, len(rows), rows[:20])
+    return found, bool(r.coverage.get("api", {}).get("complete"))
+
+
+def _by_name(r: Report) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for e in r.behavior:
+        if e.origin is Origin.direct_api:
+            out.setdefault(e.action, []).append(f"event:{e.event_id}")
+    return out
+
+
 def _files(r: Report) -> tuple[Found, bool]:
     found: Found = {}
     for a in r.artifacts:
@@ -123,8 +139,8 @@ def _files(r: Report) -> tuple[Found, bool]:
 
 
 SECTIONS: dict[str, Callable[[Report], tuple[Found, bool]]] = {
-    "config": _config, "behavior": _behavior, "rules": _rules, "iocs": _iocs, "files": _files, "imports": _imports,
-    "file": _file,
+    "config": _config, "behavior": _behavior, "apis": _apis, "rules": _rules, "iocs": _iocs, "files": _files,
+    "imports": _imports, "file": _file,
 }  # fmt: skip
 
 

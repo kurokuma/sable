@@ -10,6 +10,10 @@ from .signatures import represents
 
 # 形を合わせる際に参照したCAPEv2のリビジョン
 CAPE_REVISION = "5ded5e0dad3efa0f562be9c1de498da1e1540894"
+META_FIELDS = {"return": "return", "caller": "caller",
+               "sable_library": "library", "sable_from_memory": "from_memory",
+               "sable_elapsed_ns": "elapsed_ns"}  # fmt: skip
+META = {"represents", *META_FIELDS.values()}
 CONFIG_FIELDS = ("CNCs", "campaign", "botnet", "version", "mutex", "user_agent", "build")
 
 
@@ -29,7 +33,8 @@ def convert(r: Report) -> dict[str, Any]:
         p["calls"].append({
             "timestamp": e.timestamp_utc.isoformat() if e.timestamp_utc else None, "thread_id": e.subject.thread_id,
             "category": e.category, "api": e.action, "status": e.outcome == "success",
-            "arguments": [{"name": k, "value": v} for k, v in e.parameters.items() if k != "represents"],
+            "arguments": [{"name": k, "value": v} for k, v in e.parameters.items() if k not in META],
+            **{k: e.parameters[v] for k, v in META_FIELDS.items() if v in e.parameters},
             "sable_kind": kind, "sable_synthetic": e.observed_or_inferred is Basis.synthetic,
             "sable_event_id": e.event_id,
         })  # fmt: skip
@@ -51,7 +56,9 @@ def convert(r: Report) -> dict[str, Any]:
     return {
         "sable": {"compatibility": "partial", "cape_revision": CAPE_REVISION, "fixture_mode": r.fixture_mode,
                   "coverage": r.coverage, "debugger": r.debug,
-                  "limitations": ["CAPEの全フィールドは含まない", "malscoreは算出しない"]},
+                  "limitations": ["CAPEの全フィールドは含まない", "malscoreは算出しない",
+                                  "呼出しの名前は、記録した関数の名前のまま"],
+                  "imports": r.imports},
         "info": {"id": r.job.job_id, "version": f"sable {__version__}", "started": r.job.created.isoformat(),
                  "ended": r.job.updated.isoformat(), "category": "file", "package": r.job.profile},
         "target": {"category": "file", "file": {"name": r.job.name or r.job.fixture_id, **r.static.get("hashes", {}),
@@ -65,8 +72,9 @@ def convert(r: Report) -> dict[str, Any]:
         "CAPE": {"configs": configs,
                  "payloads": [{"sha256": a.sha256, "size": a.size} for a in r.artifacts if a.kind == "extracted"]},
         "signatures": [{"name": m.rule, "description": m.description, "sable_synthetic": m.synthetic,
+                        "sable_engine": m.engine,
                         "data": [{"evidence": x} for x in m.evidence_refs]}
-                       for m in r.matches if m.engine == "signature" and m.status == "match"],
+                       for m in r.matches if m.engine in ("signature", "cape") and m.status == "match"],
         "ttps": [{"signature": a.source_rule, "ttps": [a.technique], "sable_synthetic": a.synthetic}
                  for a in r.attack_mapping],
     }  # fmt: skip

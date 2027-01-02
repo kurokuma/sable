@@ -28,7 +28,8 @@ launcher() {
 $mark
 SABLE_HOME=\${SABLE_HOME:-$(printf %q "$data")} SABLE_GUEST_DIR=$(printf %q "$prefix/current/env/guest")
 SABLE_CAPA_RULES=$(printf %q "$prefix/current/env/rules/capa") SABLE_CAPE_RULES=$(printf %q "$prefix/current/env/rules/cape")
-export SABLE_HOME SABLE_GUEST_DIR SABLE_CAPA_RULES SABLE_CAPE_RULES PYTHONDONTWRITEBYTECODE=1
+SABLE_CAPE_SIGNATURES=$(printf %q "$prefix/current/env/rules/cape-signatures")
+export SABLE_HOME SABLE_GUEST_DIR SABLE_CAPA_RULES SABLE_CAPE_RULES SABLE_CAPE_SIGNATURES PYTHONDONTWRITEBYTECODE=1
 exec $(printf %q "$prefix/current/env/venv/bin/python") -m sable.cli "\$@"
 L
   chmod 755 "$bin/sable.new"; mv "$bin/sable.new" "$bin/sable"

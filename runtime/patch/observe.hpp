@@ -27,8 +27,9 @@ private:
 
 // amsi.dll, to which Windows hands scripts before they run: its functions are answered here, and what they are given goes to the file
 // that SABLE_SCRIPTS names. Off without it.
+// And the calls of the program's own code to the functions of apis.hpp, which go to the file that SABLE_APIS names.
 void observe_image(const std::string& path, u64 base);
-bool observe_call(ucontext_t* uc);  // true if the int 3 was at one of them: the thread is then back at its caller
+bool observe_call(ucontext_t* uc);  // true if the int 3 was at one of them: the thread then goes on where it should
 
 // The places that POCKETNT_BREAK names (x64). debug.cpp keeps an int 3 there and runs the instruction that it stands for, so the program
 // goes its own way. These two only read.

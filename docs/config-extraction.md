@@ -38,4 +38,4 @@ CAPEのYARAルールと [CAPE-parsers](https://github.com/CAPESandbox/CAPE-parse
 
 ## ルールと依存の扱い
 
-ルールはリポジトリにも配布物にも含めず、導入時に固定したコミットから取得します。作者ごとに条件が異なる可能性があるためです。リポジトリから直接使う場合は、`SABLE_CAPE_RULES` にルールの場所を、`SABLE_CAPA_RULES` にcapa-rulesの場所を指定します。
+ルールはリポジトリにも配布物にも含めず、導入時に固定したコミットから取得します。作者ごとに条件が異なる可能性があるためです。リポジトリから直接使う場合は、`SABLE_CAPE_RULES` にルールの場所を、`SABLE_CAPA_RULES` にcapa-rulesの場所を、`SABLE_CAPE_SIGNATURES` に挙動シグネチャの場所を指定します。

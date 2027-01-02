@@ -17,8 +17,9 @@ from . import suricata_scan
 MAX_OUTPUT = 16 << 20
 OUTPUT_LIMITS = {"archive": 48 << 20}
 WORKER = Path(__file__).with_name("worker.py")
-LIMITS = {"capa": (4096, 110), "floss": (4096, 110), "cape": (2048, 30), "suricata": (2048, 30)}
-PASS_ENV = ("SABLE_CAPA_RULES", "SABLE_CAPE_RULES")
+LIMITS = {"capa": (4096, 110), "floss": (4096, 110), "cape": (2048, 30), "suricata": (2048, 30),
+          "cape_signatures": (2048, 60)}  # fmt: skip
+PASS_ENV = ("SABLE_CAPA_RULES", "SABLE_CAPE_RULES", "SABLE_CAPE_SIGNATURES")
 
 
 @dataclass

@@ -23,7 +23,7 @@ ARCHIVE_SHA256 = {
     "arm64": "ac17386b69286150810ba31409add62defe16c492defdce6eaba96eb101d3a04",
 }
 # runtime/patch の内容。変更したら tests/unit/test_runtime_patch.py が正しい値を示す
-OBSERVER_SHA256 = "3f8c2b68853180a727220f8fbe9fdd4b98eab93c35276c1c3ab3c893e8ea2929"
+OBSERVER_SHA256 = "274b89aff6ac0dea663220381f237be9bbe61372862f5b553ecaa57a5c504063"
 RESERVE = 512 << 20
 
 
@@ -46,9 +46,11 @@ class PocketNT:
             platform=f"{platform.system()} {platform.machine()}", architectures=[] if blocked else ["x64", "x86"],
             process=state, file=state, registry=state, network=state, screenshot=state, memory_read=state,
             nt_events=Availability.unsupported if blocked else Availability.partial,
+            win32_api_events=Availability.unsupported if blocked else Availability.partial,
             debugger_observation=Availability.unsupported if blocked else Availability.partial,
             limitations=[*blocked, "NTイベントは主要なファイル・レジストリ・プロセス・通信の呼出しだけを記録する",
-                         "Win32 APIの呼出しは観測しない",
+                         "Win32 APIは、表にある関数を検体自身のコードから呼んだものだけを、回数の上限まで記録する。"
+                         "システムコールを直接呼ぶものや、自前で写したDLLを通るものは、ここには出ない",
                          "スクリプトの内容は、PowerShell、JScript、VBScript、.NETが検査へ渡したものだけ。cmd.exeは渡さない",
                          "プロセスインジェクションは試みを記録するが、ほかのプロセスでのスレッドの開始は実行部品が対応していない",
                          "デバッガ観測は、diagnosticで、登録済みfixtureの決まった公開関数に着いたことを読み取るだけ。"

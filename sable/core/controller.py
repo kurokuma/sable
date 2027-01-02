@@ -275,9 +275,11 @@ class Controller:
             pipeline.observe(jid, execution, found, sample.network)
             pipeline.dropped(jid, sample.sha256, execution, limits.max_artifacts, found)
             pipeline.screens(jid, execution, found)
+            pipeline.calls(jid, execution, found)
             pipeline.scripts(jid, sample.sha256, execution, found)
             pipeline.memories(jid, execution, found)
             pipeline.signatures(found)
+            pipeline.cape_signatures(jid, sample.name, data, found)
             pipeline.debugger(job.points, found)
             if isinstance(sample, Uploaded):
                 pipeline.not_synthetic(found, stored=False)
@@ -290,7 +292,7 @@ class Controller:
         report = self._report(job, sample, limits, found, execution)
         report.network, report.screenshots = found.network, found.screenshots
         report.memory, report.debug = found.memory, found.debug
-        report.scripts = found.scripts
+        report.scripts, report.imports = found.scripts, found.imports
         report.job = self.store.get_job(jid).model_copy(update={"state": final, "reason": reason, "updated": utcnow()})
         self.store.put_blob(data)
         for blob in found.blobs:
@@ -435,7 +437,11 @@ class Controller:
         seen = report.coverage["observation"]
         level = "supported" if seen["complete"] else "partial" if "events" in seen else "unsupported"
         nt = "unsupported" if level == "unsupported" else "partial"  # 主要な呼出しだけを記録するため
-        report.coverage |= {"execution": x.stop_reason, "nt_events": nt, "win32_api_events": "unsupported"}
+        report.coverage |= {
+            "execution": x.stop_reason,
+            "nt_events": nt,
+            "win32_api_events": "partial" if x.apis else "unsupported",
+        }
         report.coverage |= dict.fromkeys(("process", "file", "registry", "network"), level)
         kept = report.coverage["memory"]
         report.coverage["memory_read"] = (

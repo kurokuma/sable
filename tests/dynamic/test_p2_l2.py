@@ -9,22 +9,23 @@ import zlib
 import pytest
 
 from sable.core.models import JobState, Profile
+from sable.processing import apis
 from sable.reporting.html import render
 
 pytestmark = pytest.mark.skipif(not os.environ.get("SABLE_L2"), reason="基底イメージのある実機でのみ実行")
 
 
 def observed(outcome):
-    """完了し、欠落がなく、すべて実測であるレポートのイベントを返す。"""
+    """完了し、欠落がなく、すべて実測であるレポートから、Win32 APIの呼出しを除いたイベントを返す。"""
     job, report, detail = outcome
     assert job.state is JobState.complete, detail
     assert report.coverage["observation"]["complete"] is True, report.coverage
     assert {e.observed_or_inferred for e in report.behavior} == {"observed"}
-    assert {e.origin for e in report.behavior} <= {"direct_nt", "runner", "pcap"}
+    assert {e.origin for e in report.behavior} <= {"direct_nt", "direct_api", "runner", "pcap"}
     assert [e.seq for e in report.behavior] == list(range(len(report.behavior)))
     times = [e.monotonic_ns for e in report.behavior]
     assert None not in times and times == sorted(times)
-    return report.behavior
+    return [e for e in report.behavior if e.origin != "direct_api"]
 
 
 def evidence(store, event):
@@ -92,15 +93,17 @@ def test_child_process(lab):
 
 @pytest.mark.case("T20-05", "L2")
 @pytest.mark.parametrize("fid", ["F04", "F05"])
-def test_only_nt_events_are_claimed(lab, fid):
+def test_nt_and_win32_events_are_told_apart(lab, fid):
     outcome = lab(fid)
     events, coverage = observed(outcome), outcome[1].coverage
     nt = {e.action for e in events if e.origin == "direct_nt"}
     assert nt and nt <= set(coverage["observation"]["observed_calls"]) and all(a.startswith("Nt") for a in nt)
-    assert not any(e.origin == "direct_api" for e in events)
-    assert coverage["win32_api_events"] == "unsupported" and coverage["nt_events"] == "partial"
+    api = [e for e in outcome[1].behavior if e.action in apis.CALLS]
+    assert api and {e.origin for e in api} == {"direct_api"} and len(api) == coverage["api"]["count"]
+    assert len(api) + len(events) == len(outcome[1].behavior)
+    assert coverage["win32_api_events"] == "partial" and coverage["nt_events"] == "partial"
     caps = lab.controller.capabilities()
-    assert caps.win32_api_events == "unsupported" and caps.nt_events == "partial"
+    assert caps.win32_api_events == "partial" and caps.nt_events == "partial"
 
 
 @pytest.mark.case("T20-06", "L2")
