@@ -193,7 +193,7 @@ def test_destination_rules(c, report, stub, no_network):
                 "http://127.0.0.1.example.invalid/v1", "http://127.0.0.1:x/v1"):  # fmt: skip
         with pytest.raises(llm.LlmError):
             llm.summarize(c.store, report, settings(url), "ja")
-    with pytest.raises(llm.LlmError, match="https"):
+    with pytest.raises(llm.LlmError, match="承認"):  # httpでも、送る内容の承認は要る
         llm.summarize(c.store, report, settings("http://192.0.2.1/v1", external=True), "ja")
     away = settings("https://llm.example.invalid/v1", external=True)
     plan = llm.preview(report, away)
@@ -385,12 +385,19 @@ def test_settings_from_the_page(c, report, stub, tmp_path, monkeypatch):
         here = {"api": "openai", "base_url": stub.url, "model": "mock-3"}
         assert t.put(base, json=here).json()["key"] == "environment"
         assert t.put(base, json=here | {"base_url": stub.root}).json()["key"] == "none"
-        for bad in ({"base_url": "https://llm.example.invalid"}, {"base_url": "http://192.0.2.1", "external": True},
+        for bad in ({"base_url": "https://llm.example.invalid"}, {"base_url": "http://192.0.2.1"},
                     {"base_url": "file:///etc/passwd"}, {"api_key": "a\r\nX: y"}, {"api": "other"}):  # fmt: skip
             assert t.put(base, json=mine | bad).status_code == 422
         for given, want in ((stub.url.replace("127.0.0.1", "localhost") + "/chat/completions", stub.url),
                             (stub.root + "/v1/messages/", stub.root)):  # fmt: skip
             assert t.put(base, json=mine | {"base_url": given}).json()["settings"]["base_url"] == want
+        lan = mine | {"base_url": "http://192.0.2.1:8080/any/path", "model": "my org/model:7b@x"}
+        assert t.put(base, json=lan).status_code == 422  # 外部への送信は別に許す
+        free = t.put(base, json=lan | {"external": True}).json()["settings"]
+        assert free["base_url"] == lan["base_url"] and free["model"] == lan["model"]
+        plan = t.get(summary).json()["llm"]
+        assert plan["allowed"] and plan["external"]  # 送る内容の承認は、これまでどおり要る
+        assert "承認" in t.post(summary, json={"again": True}).json()["reason"]
         assert t.put(base, content=b"x" * 20000).status_code == 413
         (tmp_path / "llm.json").write_text("{")
         assert "llm.json" in t.get(base).json()["reason"]

@@ -827,7 +827,7 @@ async function system() {
 // ---- LLMの設定。キーは送るだけで、サーバーからは返ってこない
 const LLMS = { // 名前: [形式, 接続先, モデルの例]
   "Ollama": ["openai", "http://127.0.0.1:11434/v1", "ollama list で出る名前"], "OpenAI": ["openai", "https://api.openai.com/v1", "使うモデルの名前"],
-  "Anthropic": ["anthropic", "https://api.anthropic.com", "claude-opus-5-6"], "そのほか": ["openai", "", "使うモデルの名前"] };
+  "Anthropic": ["anthropic", "https://api.anthropic.com", "claude-opus-5-6"], "そのほか": ["openai", "", "サーバーが受け付ける名前"] };
 function llmSettings(now, note = "", good = true) {
   const s = now.settings, field = (label, control, hint) => h("label", { className: "field" }, label, control, hint && h("small", {}, hint));
   const input = (name, value, more = {}) => h("input", { name, value: value ?? "", autocomplete: "off", spellcheck: false, ...more });
@@ -843,17 +843,23 @@ function llmSettings(now, note = "", good = true) {
   const number = (name, value, min, max) => input(name, value, { type: "number", required: true, min, max });
   const wait = number("timeout_seconds", s?.timeout_seconds ?? 120, 1, 300), limit = number("max_output_tokens", s?.max_output_tokens ?? 8000, 100, 32000);
   const sent = number("max_input_chars", s?.max_input_chars ?? 24000, 1000, 100000);
+  const bare = h("p", { className: "warn" }, "httpは暗号化されません。APIキーと送る内容が途中の経路で読めるので、信頼できるネットワークの中で使ってください。");
   const allow = h("label", { className: "check" }, external, " 外部への送信を許す。要約を作るたびに、送る内容を見て承認します");
   const clear = h("button", { type: "button", onclick: guard(async () => { await keep({ api_key: "" }, "キーを消しました。"); }) }, "キーを消す");
   const inside = () => { try { return ["127.0.0.1", "[::1]", "localhost"].includes(new URL(url.value).hostname); } catch { return !url.value; } };
   function adjust() {
     const same = s && url.value.trim().replace(/\/+$/, "") === s.base_url;
     allow.hidden = inside();
+    bare.hidden = inside() || !/^http:/i.test(url.value.trim());
     model.placeholder = `例: ${LLMS[preset.value][2]}`;
     key.placeholder = !same || now.key === "none" ? "不要なら空のまま" : now.key === "saved" ? "保存済み。変えるときだけ入力" : "環境変数のキーを使用中";
     clear.hidden = !(same && now.key === "saved");
   }
-  preset.onchange = () => { [api.value, url.value] = LLMS[preset.value]; model.value = key.value = ""; external.checked = false; adjust(); };
+  preset.onchange = () => {
+    if (preset.value === "そのほか") url.select(); // 入力済みの値を土台にして直せるよう、消さない
+    else { [api.value, url.value] = LLMS[preset.value]; model.value = key.value = ""; external.checked = false; }
+    adjust();
+  };
   url.oninput = api.onchange = () => {
     preset.value = Object.keys(LLMS).find((k) => LLMS[k][0] === api.value && LLMS[k][1] === url.value.trim()) ?? "そのほか";
     adjust();
@@ -884,8 +890,8 @@ function llmSettings(now, note = "", good = true) {
     llmSettings(await get("/llm"), "無効にして、設定とキーを消しました。");
   }) }, "無効にする");
   const form = h("form", { className: "stack", onsubmit: (e) => { e.preventDefault(); guard(keep)(); } },
-    h("div", { className: "fields" }, field("使うもの", preset), field("形式", api), field("接続先", url), field("モデル", model), field("APIキー", key)),
-    allow,
+    h("div", { className: "fields" }, field("入力の候補", preset, "選ぶと形式とURLが入ります"), field("形式", api), field("Base URL", url, "自由に入力できます"), field("モデル", model, "自由に入力できます"), field("APIキー", key)),
+    allow, bare,
     h("details", {}, h("summary", {}, "詳細"), h("div", { className: "fields" }, field("応答を待つ秒数", wait), field("出力の上限（トークン）", limit, "考える過程も含みます"), field("送る事実の上限（文字）", sent))),
     h("div", { className: "row" }, h("button", { className: "primary" }, "保存"), test, clear, (s || now.reason) && off));
   $("llm").replaceChildren(panel("LLMによる要約（任意）",

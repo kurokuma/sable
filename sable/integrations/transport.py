@@ -16,7 +16,7 @@ class TooLarge(Exception):
 
 
 def problem_with(url: str, external: bool = False) -> str | None:
-    """送ってよい宛先か。external を許した場合も、暗号化されていない外部への通信は認めない。"""
+    """送ってよい宛先か。外部へは、明示して許した場合だけ。httpもhttpsも使える。"""
     try:
         u = urlsplit(url)
         _ = u.port
@@ -26,9 +26,7 @@ def problem_with(url: str, external: bool = False) -> str | None:
         return "送信先のURLが不正"
     if u.hostname in LOOPBACK:
         return None
-    if not external:
-        return "このホスト自身 (127.0.0.1, ::1) 以外へは送らない"
-    return None if u.scheme == "https" else "外部へはhttpsでしか送らない"
+    return None if external else "このホスト自身 (127.0.0.1, ::1) 以外へは送らない"
 
 
 def post(url: str, path: str, headers: dict[str, str], data: bytes, timeout: float) -> tuple[int, bytes]:
