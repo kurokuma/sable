@@ -19,7 +19,7 @@ def client(store, allow):
 def test_other_sites_cannot_use_the_api(client):
     """認証がないので、利用者のブラウザーが開いた別のサイトからの要求は、すべての経路で断る。"""
     paths = [r for r in client.app.routes if r.path.startswith("/api/")]
-    assert len(paths) == 20  # 機能の19件と、仕様（openapi.json）
+    assert len(paths) == 24  # 機能の23件と、仕様（openapi.json）
     foreign = [
         {"Origin": o} for o in ("https://evil.example", "http://127.0.0.1:9999", "https://127.0.0.1:8765", "null")
     ]
@@ -37,7 +37,7 @@ def test_other_sites_cannot_use_the_api(client):
 
 def test_contract_is_published(client):
     spec = client.get("/api/v1/openapi.json").json()
-    assert len(spec["paths"]) == 16 and "/api/v1/uploads" in spec["paths"]
+    assert len(spec["paths"]) == 18 and "/api/v1/uploads" in spec["paths"]
 
 
 def test_host_and_size_are_checked(client):

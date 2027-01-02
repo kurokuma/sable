@@ -87,7 +87,7 @@ uninstall)
   rm -rf "$prefix/releases" "$prefix/current" "$prefix/previous"; rmdir "$prefix" 2> /dev/null || true
   if [ "${2:-}" = --purge ]; then
     # SABLEが作る名前だけを消す
-    for n in store backups runtime base base.new runtime-bin windows lock token; do rm -rf "${data:?}/$n"; done
+    for n in store backups runtime base base.new runtime-bin windows lock token llm.json llm-key.json; do rm -rf "${data:?}/$n"; done
     rmdir "$data" 2> /dev/null || echo "ほかのファイルがあるので残した: $data"
   else
     echo "解析結果は残した: $data"

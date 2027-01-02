@@ -16,6 +16,9 @@ CHANGING = {
     ("POST", "/api/v1/urls"),
     ("POST", "/api/v1/jobs/{job_id}/cancel"),
     ("DELETE", "/api/v1/jobs/{job_id}"),
+    ("PUT", "/api/v1/llm"),
+    ("DELETE", "/api/v1/llm"),
+    ("POST", "/api/v1/llm/test"),
 }
 READING = {("POST", "/api/v1/compare"), ("POST", "/api/v1/similar"), ("POST", "/api/v1/reports/{job_id}/summary")}
 

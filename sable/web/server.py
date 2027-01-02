@@ -80,7 +80,7 @@ def create_app(c: Controller, hosts: set[str]) -> FastAPI:
             response = JSONResponse({"detail": "許可されないHost"}, 421)
         elif _foreign(request):
             response = JSONResponse({"detail": "ほかのサイトからの要求は受け付けない"}, 403)
-        elif request.method == "POST" and not 0 <= _length(request) <= (
+        elif request.method in ("POST", "PUT") and not 0 <= _length(request) <= (
             MAX_UPLOAD_BYTES if request.url.path == "/api/v1/uploads" else MAX_BODY
         ):
             response = JSONResponse({"detail": "本文が大きすぎる、または長さが不明"}, 413)
@@ -274,6 +274,28 @@ def create_app(c: Controller, hosts: set[str]) -> FastAPI:
     def make_summary(job_id: str, body: SummaryRequest) -> Any:
         """LLMを使う唯一の経路。失敗しても、LLMを使わない要約は返る。"""
         return llm.assist(c.store, report_of(job_id), data_dir(), body.lang, body.approval, body.again)
+
+    @api.get("/api/v1/llm")
+    def llm_configuration() -> Any:
+        """LLMの設定。キーは、保存してあるかどうかだけを返す。"""
+        return llm.configuration(data_dir())
+
+    @api.put("/api/v1/llm")
+    def configure_llm(body: llm.Change) -> Any:
+        try:
+            return llm.configure(c.store, data_dir(), body)
+        except llm.LlmError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @api.delete("/api/v1/llm", status_code=204)
+    def disable_llm() -> None:
+        """設定とキーを消して、無効にする。"""
+        llm.disable(c.store, data_dir())
+
+    @api.post("/api/v1/llm/test")
+    def test_llm() -> Any:
+        """保存した設定で、解析の内容を含まない短い文を送る。"""
+        return llm.try_out(c.store, data_dir())
 
     return api
 

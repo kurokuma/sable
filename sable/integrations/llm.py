@@ -11,9 +11,11 @@ import http.client
 import json
 import os
 import re
+import time
 import unicodedata
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, ValidationError
 
@@ -23,6 +25,8 @@ from ..reporting.brief import brief, facts
 from . import transport
 
 PROMPT_VERSION = "1"
+ANTHROPIC_VERSION = "2023-06-01"  # 互換サーバーにも通じる版。新しい版で変わった項目は使っていない
+KEY_FILE = "llm-key.json"
 Lang = Literal["ja", "en"]
 SYSTEM = {
     "ja": "あなたはマルウェア解析レポートの文章を整える補助者です。次のメッセージは、番号つきの事実を並べたJSONです。",
@@ -65,18 +69,42 @@ class LlmError(Exception):
 class Settings(Model):
     """SABLE_HOME/llm.json。このファイルがなければ、LLMは無効。"""
 
+    api: Literal["openai", "anthropic"] = "openai"
+    """要求の形式。互換のサーバーも、どちらかで使える。"""
     provider: Annotated[str, Field(max_length=64)]
     base_url: str
-    """OpenAI互換APIの場所。例: http://127.0.0.1:11434/v1"""
+    """例: http://127.0.0.1:11434/v1（OpenAI形式）、https://api.anthropic.com（Anthropic形式）"""
     model: Annotated[str, Field(min_length=1, max_length=200)]
     api_key_env: str | None = None
     """APIキーを入れた環境変数の名前。キー自体は書かない。"""
     external: bool = False
     """このホストの外へ送ることを許すか。許しても、送る内容の承認が毎回要る。"""
-    timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 60
+    timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 120
     max_input_chars: Annotated[int, Field(ge=1000, le=100_000)] = 24_000
-    max_output_tokens: Annotated[int, Field(ge=100, le=8000)] = 2000
-    token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"  # noqa: S105
+    max_output_tokens: Annotated[int, Field(ge=100, le=32_000)] = 8000
+    """考える過程も出力に数えるモデルがあるので、文章の長さより大きくする。"""
+    token_parameter: Literal["max_tokens", "max_completion_tokens"] | None = None
+    """OpenAI形式で、出力上限を渡す項目。省くと宛先から選ぶ。"""
+
+    @property
+    def limit_name(self) -> str:
+        official = urlsplit(self.base_url).hostname == "api.openai.com"
+        return self.token_parameter or ("max_completion_tokens" if official else "max_tokens")
+
+
+class Change(Model):
+    """画面とAPIから変えられる項目。環境変数の名前は、別の秘密を送らせる手段になるので受け取らない。"""
+
+    api: Literal["openai", "anthropic"]
+    base_url: Annotated[str, Field(min_length=1, max_length=2048)]
+    model: Annotated[str, Field(min_length=1, max_length=200)]
+    provider: Annotated[str, Field(max_length=64)] = ""
+    api_key: Annotated[str, Field(max_length=4096, pattern=r"^[\x21-\x7e]*$")] | None = None
+    """省くと、同じ接続先に保存したキーを使い続ける。空文字ならキーを消す。"""
+    external: bool = False
+    timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 120
+    max_input_chars: Annotated[int, Field(ge=1000, le=100_000)] = 24_000
+    max_output_tokens: Annotated[int, Field(ge=100, le=32_000)] = 8000
 
 
 class Claim(Model):
@@ -103,6 +131,104 @@ def load(home: Path) -> Settings | None:
         return Settings.model_validate_json(path.read_bytes())
     except ValidationError:
         raise LlmError("llm.json の内容が正しくない") from None
+
+
+def _write(path: Path, text: str) -> None:
+    """持ち主だけが読めるファイルとして、途中の状態を見せずに置き換える。"""
+    new = path.with_name(path.name + ".new")
+    new.unlink(missing_ok=True)
+    with os.fdopen(os.open(new, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+        f.write(text)
+    new.replace(path)
+
+
+def saved_key(home: Path, s: Settings) -> str:
+    """画面で保存したキー。保存した時と同じ接続先にだけ使う。"""
+    try:
+        kept = json.loads((home / KEY_FILE).read_bytes())
+        return str(kept["key"]) if kept["base_url"] == s.base_url else ""
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def configuration(home: Path) -> dict[str, Any]:
+    """今の設定。キーの値は返さない。"""
+    try:
+        s = load(home)
+    except LlmError as e:
+        return {"enabled": False, "reason": str(e), "settings": None, "key": "none"}
+    key = "none"
+    if s:
+        key = "saved" if saved_key(home, s) else "environment" if s.api_key_env else "none"
+    return {"enabled": s is not None, "reason": "", "key": key,
+            "settings": s.model_dump(exclude={"api_key_env", "token_parameter"}) if s else None}  # fmt: skip
+
+
+def configure(store: Store, home: Path, change: Change) -> dict[str, Any]:
+    url = re.sub(r"(?i)^(https?://)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", change.base_url.strip()).rstrip("/")
+    for tail in ("/chat/completions", "/v1/messages"):  # 経路まで含めて貼り付けた場合
+        url = url.removesuffix(tail)
+    if why := transport.problem_with(url, change.external):
+        raise LlmError(why)
+    try:
+        old = load(home)
+    except LlmError:
+        old = None
+    same = old is not None and old.base_url == url
+    s = Settings(
+        **change.model_dump(exclude={"api_key", "base_url", "provider"}), base_url=url,
+        provider=change.provider or (urlsplit(url).hostname or "")[:64],
+        api_key_env=old.api_key_env if old and same and change.api_key is None else None,
+        token_parameter=old.token_parameter if old and same else None,
+    )  # fmt: skip
+    if change.api_key:
+        _write(home / KEY_FILE, json.dumps({"base_url": url, "key": change.api_key}))
+    elif change.api_key is not None or not saved_key(home, s):  # 別の接続先のキーは残さない
+        (home / KEY_FILE).unlink(missing_ok=True)
+    _write(home / "llm.json", s.model_dump_json(indent=1, exclude_none=True))
+    store.audit("llm_configured", destination=url, model=s.model, api=s.api, external=s.external)
+    return configuration(home)
+
+
+def disable(store: Store, home: Path) -> None:
+    for name in (KEY_FILE, "llm.json"):
+        (home / name).unlink(missing_ok=True)
+    store.audit("llm_disabled")
+
+
+def try_out(store: Store, home: Path) -> dict[str, Any]:
+    """決まった短い文だけを送り、使えるかを確かめる。解析の内容は送らない。"""
+    began = time.monotonic()
+    out: dict[str, Any] = {"ok": False, "model": "", "reason": ""}
+    try:
+        if (s := load(home)) is None:
+            raise LlmError("LLMは無効")
+        if why := transport.problem_with(s.base_url, s.external):
+            raise LlmError(why)
+        text, model, _ = _ask(
+            s,
+            "You are a connection test.",
+            'Answer with this JSON object and nothing else: {"ok": true}',
+            _key(s, saved_key(home, s)),
+        )
+        out["model"] = model
+        try:
+            json.loads(_bare(text))
+        except ValueError:
+            raise LlmError("つながったが、JSONだけで答えなかった。要約に使えないことがある") from None
+        out["ok"] = True
+    except LlmError as e:
+        out["reason"] = str(e)
+    store.audit("llm_tested", ok=out["ok"], reason=out["reason"])
+    return out | {"seconds": round(time.monotonic() - began, 1)}
+
+
+def _key(s: Settings, saved: str = "") -> str:
+    if saved or not s.api_key_env:
+        return saved
+    if not (key := os.environ.get(s.api_key_env, "")):
+        raise LlmError(f"環境変数 {s.api_key_env} にAPIキーがない")
+    return key
 
 
 def mask(text: str) -> str:
@@ -138,7 +264,7 @@ def digest(value: Any) -> str:
 
 def consent(body: dict[str, Any], s: Settings) -> str:
     """承認の対象。内容、宛先、モデルのどれかが変われば、承認し直す。"""
-    return digest([body, s.base_url, s.provider, s.model])
+    return digest([body, s.base_url, s.api, s.model])
 
 
 def preview(r: Report, s: Settings | None) -> dict[str, Any]:
@@ -207,14 +333,49 @@ def check(raw: Answer, sent: dict[str, Any], lang: Lang) -> dict[str, Any]:
     return {"claims": claims, "next_steps": steps}
 
 
-def _ask(s: Settings, messages: list[dict[str, str]], key: str) -> tuple[str, str, dict[str, Any]]:
-    body = {"model": s.model, "messages": messages, "temperature": 0, "stream": False,
-            s.token_parameter: s.max_output_tokens, "response_format": {"type": "json_object"}}  # fmt: skip
+def _request(s: Settings, system: str, user: str, key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """経路、ヘッダー、本文。道具は、どちらの形式でも渡さない。"""
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if s.api == "anthropic":
+        headers["anthropic-version"] = ANTHROPIC_VERSION
+        if key:
+            headers["x-api-key"] = key
+        path = "/messages" if s.base_url.rstrip("/").endswith("/v1") else "/v1/messages"
+        return path, headers, {"model": s.model, "max_tokens": s.max_output_tokens, "system": system,
+                               "messages": [{"role": "user", "content": user}]}  # fmt: skip
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    body: dict[str, Any] = {
+        "model": s.model, "stream": False, s.limit_name: s.max_output_tokens,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }  # fmt: skip
+    if s.limit_name == "max_tokens":  # max_completion_tokens を使う新しいモデルは、温度の指定を断ることがある
+        body["temperature"] = 0
+    return "/chat/completions", headers, body
+
+
+def _read(s: Settings, value: Any) -> tuple[Any, str, int, str]:
+    """応答から、文章、終わった理由、無視した操作の数、答えたモデルを取り出す。"""
+    if s.api == "anthropic":
+        blocks = value["content"]
+        text = "".join(b["text"] for b in blocks if b["type"] == "text")
+        calls = sum(b["type"] in ("tool_use", "server_tool_use") for b in blocks)
+        return text or None, str(value.get("stop_reason")), calls, str(value.get("model") or s.model)
+    choice = value["choices"][0]
+    message = choice["message"]
+    calls = len(message.get("tool_calls") or []) + bool(message.get("function_call"))
+    return message.get("content"), str(choice.get("finish_reason")), calls, str(value.get("model") or s.model)
+
+
+REFUSED = {401: "認証または権限の失敗", 403: "認証または権限の失敗", 404: "接続先かモデルの名前が違う",
+           429: "回数か利用額の上限に達した"}  # fmt: skip
+
+
+def _ask(s: Settings, system: str, user: str, key: str) -> tuple[str, str, dict[str, Any]]:
+    path, headers, body = _request(s, system, user, key)
     try:
-        status, data = transport.post(s.base_url, "/chat/completions", headers,
+        status, data = transport.post(s.base_url, path, headers,
                                       json.dumps(body, ensure_ascii=False).encode(), s.timeout_seconds)  # fmt: skip
     except TimeoutError:
         raise LlmError(f"{s.timeout_seconds}秒以内に応答がなかった") from None
@@ -222,35 +383,34 @@ def _ask(s: Settings, messages: list[dict[str, str]], key: str) -> tuple[str, st
         raise LlmError("応答が大きすぎる") from None
     except (OSError, http.client.HTTPException) as e:
         raise LlmError(f"通信の失敗: {type(e).__name__}") from None
-    if status in (401, 403):
-        raise LlmError(f"認証または権限の失敗 ({status})")
-    if status != 200:
-        raise LlmError(f"受け付けられなかった ({status})")
+    if status != 200:  # 応答の本文には何が入っているか分からないので、見せない
+        raise LlmError(f"{REFUSED.get(status, '受け付けられなかった')} ({status})")
     try:
         value = json.loads(data)
-        choice = value["choices"][0]
-        message = choice["message"]
-        text = message.get("content")
-        calls = len(message.get("tool_calls") or []) + bool(message.get("function_call"))
+        text, finish, calls, answered = _read(s, value)
         usage = {k: v for k, v in (value.get("usage") or {}).items() if isinstance(v, int)}
-        info = {"ignored_actions": calls, "usage": usage, "finish_reason": str(choice.get("finish_reason"))[:40]}
-        answered = str(value.get("model") or s.model)[:200]
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise LlmError("応答が想定した形ではない") from None
-    if info["finish_reason"] == "length":
+    if finish in ("length", "max_tokens"):
         raise LlmError("応答が上限で途切れた")
+    if finish in ("refusal", "content_filter"):
+        raise LlmError("LLMが安全上の理由で回答を断った")
     if not isinstance(text, str):
         raise LlmError("文章が返らなかった")
-    return text, _plain(answered), info
+    return text, _plain(answered[:200]), {"ignored_actions": calls, "usage": usage, "finish_reason": finish[:40]}
+
+
+def _bare(text: str) -> str:
+    return text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 
 
 def summarize(store: Store, r: Report, s: Settings | None, lang: Lang, approval: str | None = None,
-              again: bool = False) -> dict[str, Any]:  # fmt: skip
+              again: bool = False, saved: str = "") -> dict[str, Any]:  # fmt: skip
     """LLMの文を得て保存する。失敗は LlmError で、canonicalレポートには触れない。"""
     job_id = r.job.job_id
     try:
         if s is None:
-            raise LlmError("LLMは無効（llm.json がない）")
+            raise LlmError("LLMは無効")
         if why := transport.problem_with(s.base_url, s.external):
             raise LlmError(why)
         sent = payload(r, s.max_input_chars)
@@ -258,20 +418,18 @@ def summarize(store: Store, r: Report, s: Settings | None, lang: Lang, approval:
                                  "prompt_version": PROMPT_VERSION, "lang": lang,
                                  "report_sha256": store.report_digest(job_id),
                                  "payload_sha256": digest(sent)}  # fmt: skip
-        cache = digest(about | {"base_url": s.base_url})
+        cache = digest(about | {"base_url": s.base_url, "api": s.api})
         if not again and (old := store.get_summary(job_id, cache)):
             return old | {"cached": True}
         if not _local(s) and approval != consent(sent, s):
             raise LlmError("外部へ送る内容が承認されていない。内容を確かめ、その approval を渡す")
-        key = os.environ.get(s.api_key_env, "") if s.api_key_env else ""
-        if s.api_key_env and not key:
-            raise LlmError(f"環境変数 {s.api_key_env} にAPIキーがない")
+        key = _key(s, saved)
         store.audit("llm_request", job_id, destination=s.base_url, approved=approval, **about)
-        messages = [{"role": "system", "content": f"{SYSTEM[lang]} {RULES}{LANGUAGE[lang]}"},
-                    {"role": "user", "content": json.dumps(sent, ensure_ascii=False)}]  # fmt: skip
-        text, model, info = _ask(s, messages, key)
+        text, model, info = _ask(
+            s, f"{SYSTEM[lang]} {RULES}{LANGUAGE[lang]}", json.dumps(sent, ensure_ascii=False), key
+        )
         try:
-            raw = Answer.model_validate_json(text.strip().removeprefix("```json").removesuffix("```").strip())
+            raw = Answer.model_validate_json(_bare(text))
         except ValidationError:
             raise LlmError("応答が決めた形式のJSONではない") from None
         out: dict[str, Any] = (
@@ -300,6 +458,8 @@ def assist(store: Store, r: Report, home: Path, lang: Lang, approval: str | None
     """LLMを使えなければ、理由と、LLMを使わない要約を返す。"""
     out: dict[str, Any] = {"brief": brief(r, lang), "used": False, "reason": "", "summary": None}
     try:
-        return out | {"used": True, "summary": summarize(store, r, load(home), lang, approval, again)}
+        s = load(home)
+        saved = saved_key(home, s) if s else ""
+        return out | {"used": True, "summary": summarize(store, r, s, lang, approval, again, saved)}
     except LlmError as e:
         return out | {"reason": str(e)}

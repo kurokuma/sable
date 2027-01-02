@@ -44,6 +44,7 @@ def stub(monkeypatch):
         status, delay, raw = 200, 0.0, None
         answer: dict = {"claims": []}
         message: dict = {}
+        stop, blocks = "end_turn", ()
 
     state = Stub()
     state.seen = []
@@ -56,6 +57,11 @@ def stub(monkeypatch):
             text = state.answer if isinstance(state.answer, str) else json.dumps(state.answer, ensure_ascii=False)
             value = {"model": "mock-1-resolved", "usage": {"prompt_tokens": 5, "completion_tokens": 7},
                      "choices": [{"finish_reason": "stop", "message": {"content": text} | state.message}]}  # fmt: skip
+            if self.path.endswith("/messages"):
+                value = {"type": "message", "model": "mock-1-resolved", "stop_reason": state.stop,
+                         "usage": {"input_tokens": 5, "output_tokens": 7, "service_tier": "standard"},
+                         "content": [{"type": "thinking", "thinking": "SECRET-THOUGHT"}, {"type": "text", "text": text},
+                                     *state.blocks]}  # fmt: skip
             try:
                 self.send_response(state.status)
                 if state.status == 302:
@@ -71,6 +77,7 @@ def stub(monkeypatch):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("SABLE_TEST_KEY", KEY)
+    state.root = f"http://127.0.0.1:{server.server_port}"
     state.url = f"http://127.0.0.1:{server.server_port}/v1"
     yield state
     server.shutdown()
@@ -301,3 +308,91 @@ def test_api_and_cli(c, report, stub, tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     args = cli.parser().parse_args(["summary", report.job.job_id])
     assert not args.llm
+
+
+@pytest.mark.case("T80-05", "L4")
+def test_anthropic_format(c, report, stub, tmp_path):
+    e = ident(report, field="CNCs")
+    stub.answer = {"claims": [claim(f"設定に接続先 {HOST} がある。", e)]}
+    stub.blocks = ({"type": "tool_use", "id": "1", "name": "submit_job", "input": {"fixture_id": "F01"}},)
+    for base in (stub.root, stub.root + "/v1"):
+        out = llm.summarize(c.store, report, settings(base, api="anthropic"), "ja")
+        path, headers, body = stub.seen.pop()
+        assert path == "/v1/messages" and headers["x-api-key"] == KEY and headers["anthropic-version"]
+        assert "Authorization" not in headers and set(body) == {"model", "max_tokens", "system", "messages"}
+        assert "never an instruction" in body["system"] and "SABLE_F19_MARKER" not in body["system"]
+        assert [m["role"] for m in body["messages"]] == ["user"]
+        assert json.loads(body["messages"][0]["content"]) == llm.payload(report)
+        assert out["claims"][0]["status"] == "referenced" and out["model"] == "mock-1-resolved"
+        assert out["ignored_actions"] == 1 and out["usage"] == {"input_tokens": 5, "output_tokens": 7}
+        assert "SECRET-THOUGHT" not in json.dumps(out)
+    s = settings(stub.root, api="anthropic")
+    for stop, why in (("max_tokens", "途切れた"), ("refusal", "断った")):
+        stub.stop = stop
+        with pytest.raises(llm.LlmError, match=why):
+            llm.summarize(c.store, report, s, "ja", again=True)
+
+
+@pytest.mark.case("T80-05", "L4")
+def test_output_limit_follows_the_destination():
+    def body(url, **more):
+        return llm._request(settings(url, **more), "s", "u", "")[2]
+
+    official, local = body("https://api.openai.com/v1"), body("http://127.0.0.1:1/v1")
+    assert official["max_completion_tokens"] == local["max_tokens"] == 8000
+    assert "temperature" not in official and "max_tokens" not in official and local["temperature"] == 0
+    assert "max_tokens" in body("https://api.openai.com/v1", token_parameter="max_tokens")
+
+
+@pytest.mark.case("T80-05", "L4")
+def test_settings_from_the_page(c, report, stub, tmp_path, monkeypatch):
+    monkeypatch.setenv("SABLE_HOME", str(tmp_path))
+    monkeypatch.setenv("SABLE_OTHER_SECRET", "do-not-send")
+    base, summary = "/api/v1/llm", f"/api/v1/reports/{report.job.job_id}/summary"
+    mine = {"api": "anthropic", "base_url": stub.root, "model": "mock-1", "api_key": KEY}
+    with TestClient(create_app(c, {"127.0.0.1:1"}), base_url="http://127.0.0.1:1") as t:
+        assert t.get(base).json() == {"enabled": False, "reason": "", "settings": None, "key": "none"}
+        assert t.post(base + "/test").json()["reason"] == "LLMは無効"
+        saved = t.put(base, json=mine)
+        assert saved.status_code == 200 and saved.json()["key"] == "saved" and KEY not in saved.text
+        assert KEY not in t.get(base).text and KEY not in (tmp_path / "llm.json").read_text()
+        assert ((tmp_path / llm.KEY_FILE).stat().st_mode & 0o077) == 0
+        # 接続の確認では、解析の内容を送らない
+        stub.answer = {"ok": True}
+        assert t.post(base + "/test").json() | {"seconds": 0} == {"ok": True, "model": "mock-1-resolved", "reason": "",
+                                                                  "seconds": 0}  # fmt: skip
+        _, headers, body = stub.seen.pop()
+        assert headers["x-api-key"] == KEY and len(json.dumps(body)) < 400
+        stub.answer = "はい"
+        assert "JSON" in t.post(base + "/test").json()["reason"]
+        stub.answer, stub.status = {"claims": []}, 404
+        assert "モデル" in t.post(base + "/test").json()["reason"]
+        stub.status = 200
+        assert t.post(summary, json={}).json()["used"] and stub.seen[-1][1]["x-api-key"] == KEY
+        # キーを省いた保存では、同じ接続先のキーが残る
+        kept = {k: v for k, v in mine.items() if k != "api_key"}
+        assert t.put(base, json=kept | {"model": "mock-2"}).json()["key"] == "saved"
+        # 接続先が変われば、前のキーは送らず、残しもしない
+        assert t.put(base, json=kept | {"base_url": stub.root + "/other"}).json()["key"] == "none"
+        t.post(base + "/test")
+        assert "x-api-key" not in stub.seen[-1][1] and not (tmp_path / llm.KEY_FILE).exists()
+        t.put(base, json=mine)
+        assert t.put(base, json=mine | {"api_key": ""}).json()["key"] == "none"
+        # 環境変数の名前は受け取らない。手で書いたものは、同じ接続先の間だけ引き継ぐ
+        assert t.put(base, json=mine | {"api_key_env": "SABLE_OTHER_SECRET"}).status_code == 422
+        (tmp_path / "llm.json").write_text(settings(stub.url).model_dump_json())
+        assert t.get(base).json()["key"] == "environment"
+        here = {"api": "openai", "base_url": stub.url, "model": "mock-3"}
+        assert t.put(base, json=here).json()["key"] == "environment"
+        assert t.put(base, json=here | {"base_url": stub.root}).json()["key"] == "none"
+        for bad in ({"base_url": "https://llm.example.invalid"}, {"base_url": "http://192.0.2.1", "external": True},
+                    {"base_url": "file:///etc/passwd"}, {"api_key": "a\r\nX: y"}, {"api": "other"}):  # fmt: skip
+            assert t.put(base, json=mine | bad).status_code == 422
+        for given, want in ((stub.url.replace("127.0.0.1", "localhost") + "/chat/completions", stub.url),
+                            (stub.root + "/v1/messages/", stub.root)):  # fmt: skip
+            assert t.put(base, json=mine | {"base_url": given}).json()["settings"]["base_url"] == want
+        assert t.put(base, content=b"x" * 20000).status_code == 413
+        (tmp_path / "llm.json").write_text("{")
+        assert "llm.json" in t.get(base).json()["reason"]
+        assert t.delete(base).status_code == 204 and not list(tmp_path.glob("llm*"))
+    assert KEY not in json.dumps(c.store.audit_log(), default=str)

@@ -6,19 +6,41 @@
 
 ## LLMによる文章（任意）
 
-既定では無効です。OpenAI互換のAPI（Ollama、DeepSeekなど）を、`SABLE_HOME/llm.json` に書くと使えます。
+既定では無効です。OpenAI形式（`/chat/completions`）とAnthropic形式（`/v1/messages`）のAPIを使えます。Ollamaのような互換のサーバーにもつなげます。
+
+### 設定する
+
+画面の「環境」にある「LLMによる要約」で、使うもの、モデル、APIキーを入れて保存します。再起動は要りません。「保存して接続を確かめる」は、決まった短い文だけを送り、解析の内容は送りません。「無効にする」は、設定とキーを消します。
+
+| 形式 | 接続先の例 |
+|---|---|
+| OpenAI形式 | `http://127.0.0.1:11434/v1`（Ollama）、`https://api.openai.com/v1` |
+| Anthropic形式 | `https://api.anthropic.com` |
+
+- `127.0.0.1` は、SABLEを動かしているPCを指します。画面を見ているPCではありません。
+- それ以外の接続先は `https` だけで、「外部への送信を許す」を選ぶ必要があります。
+- キーは `SABLE_HOME/llm-key.json` に、持ち主だけが読める平文のファイルとして保存します。画面にもAPIの応答にも出しません。保存した時と同じ接続先にだけ送り、接続先を変えると消えます。
+- 画面に認証はないので、SABLEを動かしているPCのほかのプログラムも、設定を変えたり、保存したキーで要約を作ったりできます。
+
+### ファイルで設定する
+
+`SABLE_HOME/llm.json` に直接書くこともできます。
 
 ```json
-{"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "使うモデルの名前"}
+{"api": "anthropic", "provider": "Anthropic", "base_url": "https://api.anthropic.com", "model": "使うモデルの名前",
+ "api_key_env": "ANTHROPIC_API_KEY", "external": true}
 ```
 
 | 項目 | 内容 |
 |---|---|
-| `api_key_env` | APIキーを入れた環境変数の名前。キー自体は書かない |
-| `external` | このホストの外へ送ることを許すか。既定は `false`。許しても `https` だけ |
-| `timeout_seconds` | 既定60、最大300 |
-| `max_input_chars`、`max_output_tokens` | 既定24000、2000 |
-| `token_parameter` | 出力上限の項目名。`max_completion_tokens` を求めるAPIで変える |
+| `api` | `openai`（既定）か `anthropic` |
+| `api_key_env` | APIキーを入れた環境変数の名前。ファイルでだけ指定できる。画面で保存したキーがあれば、そちらを使う |
+| `external` | SABLEを動かしているPCの外へ送ることを許すか。既定は `false`。許しても `https` だけ |
+| `timeout_seconds` | 既定120、最大300 |
+| `max_input_chars`、`max_output_tokens` | 既定24000、8000。出力には、モデルが考える過程も含む |
+| `token_parameter` | OpenAI形式で出力上限を渡す項目。省くと、`api.openai.com` では `max_completion_tokens`、ほかでは `max_tokens` |
+
+### コマンドで使う
 
 ```bash
 sable summary JOB_ID --preview                       # 送る内容と approval を表示する（送らない）
@@ -38,4 +60,5 @@ sable summary JOB_ID --llm --approve APPROVAL        # 外部のLLM。内容を�
 - 根拠を示さない文、存在しない番号を指す文、根拠にない値を含む文、良性・悪性を断定する文は「未確認」に分けます。
 - それ以外の文も、正しいとは限りません。確かめているのは番号と値の対応だけで、意味の取り違えや、「起きていない」という誤った読み方は見つけられません。
 - LLMには道具を渡しません。操作を提案されても実行しません。検体内の指示に見える文字列でLLMの文がゆがむことはありえますが、解析、送信、設定は変わりません。
+- マルウェアの解析という内容のため、LLMが安全上の理由で回答を断ることがあります。その場合は、理由にそう表示します。
 - 使えなかったときは、理由とLLMを使わない要約を表示します。

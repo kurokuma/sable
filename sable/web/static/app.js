@@ -707,7 +707,7 @@ function summary(r) {
           claims("unverified").length ? h("div", {}, h("h3", {}, "未確認（根拠をたどれない文）"), lines(claims("unverified"))) : null,
           made.next_steps.length ? h("div", {}, h("h3", {}, "LLMの提案（実行はされません）"), lines(made.next_steps.map((x) => h("li", {}, x.text, cited(x))))) : null),
         llm.enabled ? h("p", { className: "note" }, `送信先: ${llm.destination}（${llm.external ? "外部" : "このPC"}）、モデル: ${llm.model}`) :
-          h("p", { className: "note" }, llm.reason || "無効です。使うには、保存先の llm.json に接続先を書きます。"),
+          h("p", { className: "note" }, llm.reason || "無効です。", " ", h("a", { href: "#/system" }, "環境の画面で設定する")),
         llm.enabled && (llm.allowed ? h("div", { className: "row" }, ask) : h("p", { className: "warn" }, llm.reason)),
         llm.enabled && h("details", { open: llm.external }, h("summary", {}, "送る内容"), h("pre", {}, JSON.stringify(llm.payload, null, 1)))));
   }
@@ -821,6 +821,78 @@ async function system() {
       ["VMの外部通信", "なし"], ["ホストとの共有", "なし"], ["SABLEの版", health.version]])),
     caps && panel("観測できるもの", facts(Object.entries(names).map(([k, v]) => [v, yes[caps[k]]]))),
     caps?.limitations.length ? panel("制限", h("ul", { className: "list" }, caps.limitations.map((t) => h("li", {}, t)))) : null].filter(Boolean));
+  llmSettings(await get("/llm"));
+}
+
+// ---- LLMの設定。キーは送るだけで、サーバーからは返ってこない
+const LLMS = { // 名前: [形式, 接続先, モデルの例]
+  "Ollama": ["openai", "http://127.0.0.1:11434/v1", "ollama list で出る名前"], "OpenAI": ["openai", "https://api.openai.com/v1", "使うモデルの名前"],
+  "Anthropic": ["anthropic", "https://api.anthropic.com", "claude-opus-5-6"], "そのほか": ["openai", "", "使うモデルの名前"] };
+function llmSettings(now, note = "", good = true) {
+  const s = now.settings, field = (label, control, hint) => h("label", { className: "field" }, label, control, hint && h("small", {}, hint));
+  const input = (name, value, more = {}) => h("input", { name, value: value ?? "", autocomplete: "off", spellcheck: false, ...more });
+  const known = Object.keys(LLMS).find((k) => s && LLMS[k][0] === s.api && LLMS[k][1] === s.base_url);
+  const preset = h("select", { name: "preset" }, Object.keys(LLMS).map((k) => h("option", {}, k)));
+  preset.value = known ?? (s ? "そのほか" : "Ollama");
+  const api = h("select", { name: "api" }, h("option", { value: "openai" }, "OpenAI形式"), h("option", { value: "anthropic" }, "Anthropic形式"));
+  api.value = s?.api ?? "openai";
+  const url = input("base_url", s?.base_url ?? LLMS.Ollama[1], { required: true, maxLength: 2048, placeholder: "https://" });
+  const model = input("model", s?.model, { required: true, maxLength: 200 });
+  const key = input("api_key", "", { type: "password", maxLength: 4096, autocomplete: "new-password" });
+  const external = h("input", { type: "checkbox", name: "external", checked: !!s?.external });
+  const number = (name, value, min, max) => input(name, value, { type: "number", required: true, min, max });
+  const wait = number("timeout_seconds", s?.timeout_seconds ?? 120, 1, 300), limit = number("max_output_tokens", s?.max_output_tokens ?? 8000, 100, 32000);
+  const sent = number("max_input_chars", s?.max_input_chars ?? 24000, 1000, 100000);
+  const allow = h("label", { className: "check" }, external, " 外部への送信を許す。要約を作るたびに、送る内容を見て承認します");
+  const clear = h("button", { type: "button", onclick: guard(async () => { await keep({ api_key: "" }, "キーを消しました。"); }) }, "キーを消す");
+  const inside = () => { try { return ["127.0.0.1", "[::1]", "localhost"].includes(new URL(url.value).hostname); } catch { return !url.value; } };
+  function adjust() {
+    const same = s && url.value.trim().replace(/\/+$/, "") === s.base_url;
+    allow.hidden = inside();
+    model.placeholder = `例: ${LLMS[preset.value][2]}`;
+    key.placeholder = !same || now.key === "none" ? "不要なら空のまま" : now.key === "saved" ? "保存済み。変えるときだけ入力" : "環境変数のキーを使用中";
+    clear.hidden = !(same && now.key === "saved");
+  }
+  preset.onchange = () => { [api.value, url.value] = LLMS[preset.value]; model.value = key.value = ""; external.checked = false; adjust(); };
+  url.oninput = api.onchange = () => {
+    preset.value = Object.keys(LLMS).find((k) => LLMS[k][0] === api.value && LLMS[k][1] === url.value.trim()) ?? "そのほか";
+    adjust();
+  };
+  async function keep(more = {}, done = "保存しました。") {
+    if (!form.reportValidity()) return;
+    if (!inside() && !external.checked) throw new Error("接続先がSABLEを動かしているPCの外にあります。使うには「外部への送信を許す」を選んでください");
+    const body = { api: api.value, base_url: url.value.trim(), model: model.value.trim(), external: !inside() && external.checked,
+      provider: preset.value === "そのほか" ? "" : preset.value,
+      timeout_seconds: +wait.value, max_output_tokens: +limit.value, max_input_chars: +sent.value, ...(key.value && { api_key: key.value.trim() }), ...more };
+    const r = await (await request("/llm", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
+    llmSettings(r, done);
+    return r;
+  }
+  const test = h("button", { type: "button", onclick: guard(async () => {
+    test.disabled = true;
+    test.textContent = "確かめています";
+    try {
+      const saved = await keep();
+      if (!saved) return;
+      llmSettings(saved, "保存しました。接続を確かめています。");
+      const r = await post("/llm/test", {});
+      llmSettings(saved, r.ok ? `つながりました（${r.model}、${r.seconds}秒）。` : `保存しましたが、使えませんでした: ${r.reason}`, r.ok);
+    } finally { test.disabled = false; test.textContent = "保存して接続を確かめる"; }
+  }) }, "保存して接続を確かめる");
+  const off = h("button", { type: "button", className: "danger", onclick: guard(async () => {
+    await request("/llm", { method: "DELETE" });
+    llmSettings(await get("/llm"), "無効にして、設定とキーを消しました。");
+  }) }, "無効にする");
+  const form = h("form", { className: "stack", onsubmit: (e) => { e.preventDefault(); guard(keep)(); } },
+    h("div", { className: "fields" }, field("使うもの", preset), field("形式", api), field("接続先", url), field("モデル", model), field("APIキー", key)),
+    allow,
+    h("details", {}, h("summary", {}, "詳細"), h("div", { className: "fields" }, field("応答を待つ秒数", wait), field("出力の上限（トークン）", limit, "考える過程も含みます"), field("送る事実の上限（文字）", sent))),
+    h("div", { className: "row" }, h("button", { className: "primary" }, "保存"), test, clear, (s || now.reason) && off));
+  $("llm").replaceChildren(panel("LLMによる要約（任意）",
+    h("p", { className: "note" }, now.enabled ? `有効です。${s.base_url} の ${s.model} を使います。` : now.reason || "無効です。保存すると、各解析の「要約」で文章を作れるようになります。"),
+    h("p", { role: "status", className: good ? "" : "warn" }, note), form,
+    h("p", { className: "note" }, "127.0.0.1は、SABLEを動かしているPCを指します。キーはそのPCのファイルに平文で保存し、この画面には表示しません。接続先を変えると、キーの入れ直しが要ります。")));
+  adjust();
 }
 
 // ---- 画面の切替え
