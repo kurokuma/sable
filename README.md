@@ -176,7 +176,7 @@ curl http://127.0.0.1:8765/api/v1/jobs/JOB_ID                                   
 curl http://127.0.0.1:8765/api/v1/jobs/JOB_ID/report -o report.json                      # レポート
 ```
 
-VMでの実行、暗号化ZIP、ほかの経路は [docs/api.md](docs/api.md) にあります。
+VMでの実行、暗号化ZIP、ほかの経路は[API仕様](#api仕様)にあります。
 
 ### 投入した検体をVMで実行する
 
@@ -206,6 +206,223 @@ sable prune --days 30                           # 30日より前に終わった�
 画面（`sable serve`）が動いている間は、これらのコマンドを使えません。画面から操作するか、画面を止めてから実行します。
 
 画面では、一覧の各行の「削除」で1件ずつ、チェックボックスで選んで「まとめて削除」で一度に消せます。どちらも確認を挟みます。解析中のものは、先に中止します。同じ検体の解析がほかに残っている間は、検体の本体は消えません。削除したことは監査ログに残ります。
+
+## API仕様
+
+`sable serve` が、画面と同じアドレスで提供します。
+
+| 項目 | 内容 |
+|---|---|
+| 基点 | `http://127.0.0.1:8765/api/v1`（以下の経路は、この後ろに付ける） |
+| 認証 | なし |
+| 待ち受け | 127.0.0.1だけ。別のPCからは、[画面を開く](#画面を開く)と同じSSHトンネルで使う |
+| 形式 | JSON（UTF-8）。検体の投入では、本文がファイルの中身そのもの |
+| 日時 | UTCのISO 8601形式 |
+| OpenAPI | `GET /openapi.json` |
+
+レポートの文字列には、検体が作った値がそのまま入ります。HTMLやコマンドとして解釈せず、データとして扱ってください。
+
+### 投入から取得まで
+
+`curl` と `jq` を使う例です。
+
+```bash
+api=http://127.0.0.1:8765/api/v1
+
+# 投入する。応答は解析の配列
+id=$(curl -sS --fail-with-body --data-binary @sample.exe "$api/uploads?name=sample.exe" | jq -r '.[0].job_id')
+
+# 終わるまで待つ
+until curl -sS "$api/jobs/$id" | jq -e '.state | IN("complete","partial","timed_out","cancelled","rejected","failed")' > /dev/null; do sleep 2; done
+
+# レポートを取得する
+curl -sS "$api/jobs/$id/report" -o report.json
+curl -sS "$api/jobs/$id/report?format=html" -o report.html
+```
+
+### 経路の一覧
+
+| 方法 | 経路 | 内容 | 成功時 |
+|---|---|---|---|
+| POST | `/uploads` | ファイルの投入 | 202、解析の配列 |
+| POST | `/urls` | URLからの投入 | 202、解析の配列 |
+| POST | `/jobs` | 付属の無害な検体の解析 | 202、解析 |
+| GET | `/jobs` | 解析の一覧と検索 | 200、解析の配列（新しい順） |
+| GET | `/jobs/{job_id}` | 状態 | 200、解析 |
+| POST | `/jobs/{job_id}/cancel` | 中止の依頼 | 202、解析 |
+| DELETE | `/jobs/{job_id}` | 結果と保存した検体の削除。元には戻せない | 204、本文なし |
+| GET | `/jobs/{job_id}/report` | レポート | 200 |
+| GET | `/jobs/{job_id}/events` | 挙動の記録 | 200、配列 |
+| GET | `/jobs/{job_id}/artifacts` | 保存物の一覧。中身は返さない | 200、配列 |
+| GET | `/jobs/{job_id}/configs` | 抽出したマルウェアの設定 | 200、配列 |
+| GET | `/jobs/{job_id}/screenshots/{番号}` | 画面のPNG。番号は1から | 200、`image/png` |
+| POST | `/compare` | レポートの比較 | 200 |
+| POST | `/similar` | 類似度とグループ分け | 200 |
+| GET | `/reports/{job_id}/summary` | LLMを使わない要約と、保存済みのLLMの要約。`lang=en` で英語 | 200 |
+| POST | `/reports/{job_id}/summary` | LLMによる要約の作成 | 200 |
+| GET | `/fixtures` | 付属の無害な検体の一覧 | 200、配列 |
+| GET | `/health` | 版、使える機能、安全に関する設定 | 200 |
+| GET | `/capabilities` | 実行基盤の対応範囲 | 200 |
+
+### POST /uploads
+
+ファイルの中身を、そのまま本文にします。1件32MBまでです。`curl -F` などのmultipart形式は415で断ります。指定はURLの問い合わせ文字列に書きます。
+
+| 名前 | 型 | 既定 | 内容 |
+|---|---|---|---|
+| `name` | 文字列 | `sample` | ファイル名。拡張子でスクリプトの種類を見分ける。日本語や空白はパーセント符号化する |
+| `execute` | 真偽 | `false` | `true` でVMで実行する。付けなければ静的解析だけ |
+| `seconds` | 整数 | 60 | 実行する秒数。5から60 |
+| `arguments` | 文字列 | 空 | コマンドラインの引数 |
+| `entry` | 文字列 | 空 | DLLで呼ぶ関数の名前か `#番号`。空なら自動で選ぶ |
+
+暗号化ZIPのパスワードは、URLに残らないよう `X-SABLE-Password` ヘッダーで渡します（パーセント符号化）。暗号化ZIPは、中のファイルごとに1件の解析になります。
+
+```bash
+# VMで30秒動かす
+curl -sS --data-binary @sample.exe "$api/uploads?name=sample.exe&execute=true&seconds=30"
+# 暗号化ZIP
+curl -sS --data-binary @sample.zip -H "X-SABLE-Password: infected" "$api/uploads?name=sample.zip"
+```
+
+VMで実行するには、先に解析用のPCで `sable execution allow` による承認が要ります。APIからは承認できません。
+
+### POST /urls
+
+`sable serve --allow-url` で起動した場合だけ使えます。
+
+| 名前 | 型 | 既定 | 内容 |
+|---|---|---|---|
+| `url` | 文字列 | 必須 | httpかhttpsのURL。内部のアドレスには接続しない |
+| `password` | 文字列 | 空 | 暗号化ZIPのパスワード |
+| `execute` | 真偽 | `false` | VMで実行する |
+| `options` | オブジェクト | | `arguments`、`entry`、`seconds`。意味は `/uploads` と同じ |
+
+```bash
+curl -sS -H "Content-Type: application/json" "$api/urls" \
+  -d '{"url": "https://example.com/a.exe", "execute": true, "options": {"seconds": 30}}'
+```
+
+### POST /jobs
+
+| 名前 | 型 | 既定 | 内容 |
+|---|---|---|---|
+| `fixture_id` | 文字列 | 必須 | `/fixtures` にある番号（`F00` など） |
+| `variant` | 文字列 | 自動 | `/fixtures` の `variants` から選ぶ |
+| `profile` | 文字列 | `static` | `static`（静的解析）、`standard`（VMで実行）、`diagnostic`（デバッガ観測） |
+| `points` | 文字列の配列 | すべて | `diagnostic` で観測する関数 |
+
+### GET /jobs
+
+| 名前 | 既定 | 内容 |
+|---|---|---|
+| `q` | なし | 名前、ハッシュ、保存物、抽出した設定、当たったルールから探す。256文字まで |
+| `limit` | 50 | 1から500 |
+| `offset` | 0 | 読み飛ばす件数 |
+
+### 解析（job）の形
+
+```json
+{
+  "job_id": "3d2b3958b8994fee97a7931a6837942e",
+  "fixture_id": "UPLOAD",
+  "variant": "x64",
+  "name": "sample.exe",
+  "source": "upload",
+  "sample_sha256": "951a214ae3e34a9b009e2c8c28b6a9561fc345d315399f6191f3cff0d13ac33f",
+  "file_type": "EXE（x64）",
+  "profile": "standard",
+  "points": [],
+  "state": "complete",
+  "reason": "",
+  "created": "2027-01-02T11:05:16.709753Z",
+  "updated": "2027-01-02T11:05:58.680665Z"
+}
+```
+
+`source` は `upload`、`archive`（暗号化ZIP）、`url`、`fixture`（付属の検体）のどれかです。
+
+| `state` | 意味 | 終了 |
+|---|---|---|
+| `accepted`、`validating`、`queued` | 受付、確認中、待機中 | |
+| `running` | VMで実行中 | |
+| `processing`、`reporting` | 解析中、まとめ中 | |
+| `complete` | 完了 | ○ |
+| `partial` | 一部だけ完了。`reason` に理由が入る | ○ |
+| `timed_out` | 時間切れ。それまでの記録は残る | ○ |
+| `cancelled` | 中止 | ○ |
+| `rejected` | 実行の条件を満たさない | ○ |
+| `failed` | 失敗。`reason` に理由が入る | ○ |
+
+`complete`、`partial`、`timed_out` 以外では、レポートがないことがあります。
+
+### GET /jobs/{job_id}/report
+
+| 名前 | 既定 | 内容 |
+|---|---|---|
+| `format` | `json` | `json`、`html`、`cape`（CAPE互換のJSON）、`stix`（STIX 2.1）、`misp` |
+| `lang` | `ja` | HTMLの言語。`ja` か `en` |
+
+`json` の主な項目は次のとおりです。
+
+| 項目 | 内容 |
+|---|---|
+| `job`、`sample` | 解析の情報と、検体のハッシュや大きさ |
+| `static` | 静的解析の結果 |
+| `execution` | 終了の理由、終了コード、標準出力など。実行しなければ `null` |
+| `behavior` | 挙動の記録。`/events` と同じ形 |
+| `network` | 通信。DNS、HTTP、TLSの内容を含む |
+| `scripts` | スクリプトの展開後の内容 |
+| `screenshots`、`memory`、`artifacts` | 画面、保存したメモリ、保存物の一覧 |
+| `configs` | 抽出したマルウェアの設定 |
+| `matches`、`attack_mapping` | 当たったルールと、ATT&CKの候補 |
+| `ioc_candidates` | IOCの候補 |
+| `coverage`、`errors` | 観測できた範囲と、解析中の問題 |
+| `verdict` | 常に `not_assessed`。良性か悪性かは判定しない |
+
+### GET /jobs/{job_id}/events
+
+| 名前 | 既定 | 内容 |
+|---|---|---|
+| `category` | すべて | `process`、`file`、`registry`、`network`、`memory` など |
+| `limit` | 100 | 1から500 |
+| `offset` | 0 | 読み飛ばす件数 |
+
+各記録の `subject` に行ったプロセス、`action` に操作、`outcome` に結果、`parameters` に対象や値が入ります。
+
+### POST /compare、POST /similar
+
+本文は `{"job_ids": ["...", "..."]}` です。`/compare` は2件から5件、`/similar` は2件から50件までで、`/similar` には `threshold`（0より大きく1以下、既定0.6）も指定できます。
+
+### POST /reports/{job_id}/summary
+
+| 名前 | 既定 | 内容 |
+|---|---|---|
+| `lang` | `ja` | `ja` か `en` |
+| `approval` | なし | 外部のLLMへ送る内容を確かめた印。`GET` の応答の `llm.approval` の値を渡す |
+| `again` | `false` | 保存済みの要約があっても作り直す |
+
+LLMの設定は [docs/summary.md](docs/summary.md) にあります。設定がなければ、応答の `used` が `false` になり、LLMを使わない要約だけを返します。
+
+### エラー
+
+本文は `{"detail": "理由"}` です。入力の形が違う場合だけ、`detail` が配列になります。
+
+| 番号 | 意味 |
+|---|---|
+| 403 | ほかのWebサイトのページから送られた要求 |
+| 404 | 解析、レポート、画面がない |
+| 409 | 解析が終わっていないのに、レポートの取得か削除をしようとした |
+| 413 | 本文が大きすぎる、または `Content-Length` がない。投入以外の本文は16KBまで |
+| 415 | multipart形式 |
+| 421 | `Host` が、`127.0.0.1` か `localhost` の待ち受けポートではない |
+| 422 | 入力が正しくない、または実行やURLからの取得が許可されていない |
+
+### 認証がないことの影響
+
+解析用のPCで動くプログラムと、そこにログインできる人は、誰でも検体の投入、実行（承認済みの場合）、結果の閲覧と削除ができます。複数人で使うPCには向きません。待ち受けるアドレスを外へ広げる中継は設定しないでください。
+
+ブラウザーで開いたほかのサイトがこのAPIを勝手に使うことは、`Host`、`Origin`、`Sec-Fetch-Site` の確認で防ぎます。
 
 ## 主な限界
 
@@ -324,7 +541,6 @@ SABLEは、CAPEのYARAルールとCAPE-parsersを利用しています。CAPEの
 |---|---|
 | [install.md](docs/install.md) | 導入、更新、巻き戻し、削除、バックアップ |
 | [linux-runner.md](docs/linux-runner.md) | 観測の範囲、模擬サーバー、リポジトリから直接使う手順 |
-| [api.md](docs/api.md) | APIの使い方 |
 | [isolation.md](docs/isolation.md) | 隔離の設計、残っている危険、実行の承認 |
 | [config-extraction.md](docs/config-extraction.md) | ファミリーの判定と設定の抽出 |
 | [summary.md](docs/summary.md) | 要約と、任意のLLM |
