@@ -25,6 +25,7 @@ class Kind(IntEnum):
     FILES = 11
     MEMORY = 12
     CUT = 13  # 種類ごとの上限に達した。本文はその種類の番号1バイト
+    SCRIPTS = 14
 
 
 # 単調時計と実時刻（ともにns）、取りこぼしたパケット数。READYの直前と終了時に送る

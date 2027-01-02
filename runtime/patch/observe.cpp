@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -16,13 +17,16 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "cpu.hpp"
 #include "file.hpp"
@@ -265,11 +269,212 @@ private:
     bool tried_ = false, ended_ = false, good_ = true, whole_ = true;
 };
 
+// Programs that run scripts, and .NET, hand what they are about to run to amsi.dll, after whatever hid it was undone. Without a scanner
+// on the machine they are told that there is none, and hand over nothing. Here the seven functions of amsi.dll that they call answer as
+// those of a machine whose scanner finds nothing, and what they are given is kept. An int 3 stands at the start of each.
+struct Given {
+    u32 magic, kind;
+    u64 at;
+    u32 process, thread, app, name, full, kept;
+};
+static_assert(sizeof(Given) == 40);
+
+class Scans {
+public:
+    enum Kind : u32 { kBuffer = 0, kString = 1, kOperation = 2, kNoMore = 3, kChanged = 4 };
+    static Scans& get() {
+        static Scans* s = new Scans;
+        return *s;
+    }
+
+    void mapped(const std::string& path, u64 base) {
+        if (!std::getenv("SABLE_SCRIPTS") || !ours(path)) return;
+        std::lock_guard lk(mu_);
+        const u64 end = base + *gp<u32>(base + *gp<u32>(base + 0x3C) + 0x50);
+        std::erase_if(places_, [&](auto& p) { return p.first >= base && p.first < end; });
+        for (u32 i = 0; i < std::size(kFunctions); ++i) {
+            const u64 at = pe_export(base, kFunctions[i].name);
+            if (!at || at >= end) continue;
+            void* page = gp<void>(at & ~0xFFFull);
+            if (mprotect(page, 4096, PROT_READ | PROT_WRITE)) continue;
+            *gp<u8>(at) = 0xCC;
+            mprotect(page, 4096, PROT_READ | PROT_EXEC);
+            places_[at] = i;
+        }
+    }
+
+#ifdef __x86_64__
+    bool call(ucontext_t* uc) {
+        u32 which;
+        {
+            std::lock_guard lk(mu_);
+            const auto it = places_.find(uc_pc(uc) - 1);
+            if (it == places_.end()) return false;
+            which = it->second;
+        }
+        const bool narrow_mode = static_cast<u16>(greg(uc, REG_CSGSFS)) == 0x23;
+        const u32 count = kFunctions[which].arguments;
+        const u64 sp = uc_sp(uc), slot = narrow_mode ? 4 : 8;
+        u64 back = 0, a[6] = {};
+        if (!read(&back, sp, slot)) return false;
+        for (u32 i = 0; i < count; ++i) {
+            if (!narrow_mode && i < 4) a[i] = greg(uc, (const int[]){REG_RCX, REG_RDX, REG_R8, REG_R9}[i]);
+            else read(&a[i], sp + slot * (i + 1), slot);
+        }
+        if (which == kScanBuffer || which == kNotify) a[2] = static_cast<u32>(a[2]);
+        uc_result(uc) = answer(which, a, slot);
+        uc_pc(uc) = back;
+        uc_sp(uc) = sp + slot + (narrow_mode ? 4 * count : 0);
+        return true;
+    }
+#endif
+
+    // At the end: whether the program took the places away, so that there may have been more than what is here.
+    void finish() {
+        std::lock_guard lk(mu_);
+        for (auto& [at, which] : places_) {
+            auto s = AddressSpace::get().section_at(at);
+            u8 now_there = 0xCC;
+            if (!s || !ours(narrow(s->nt_path)) || !read(&now_there, at, 1) || now_there == 0xCC) continue;
+            put(kChanged, {}, {}, {}, 0);
+            return;
+        }
+    }
+
+private:
+    struct Function {
+        const char* name;
+        u32 arguments;
+    };
+    enum : u32 { kInitialize, kUninitialize, kOpen, kClose, kScanBuffer, kScanString, kNotify };
+    static constexpr Function kFunctions[] = {{"AmsiInitialize", 2}, {"AmsiUninitialize", 1}, {"AmsiOpenSession", 2}, {"AmsiCloseSession", 2},
+                                              {"AmsiScanBuffer", 6}, {"AmsiScanString", 5}, {"AmsiNotifyOperation", 5}};
+    static constexpr u32 kSlots = 64, kSlot = 1024, kMagic = 0x49534D41, kInvalid = 0x80070057, kNoMemory = 0x8007000E;
+    static constexpr u32 kMostOfOne = 1u << 20, kMostNames = 1000;  // bytes
+
+    static bool ours(const std::string& path) {
+        auto ends = [&](std::string_view with) {
+            if (path.size() < with.size()) return false;
+            for (size_t i = 0, from = path.size() - with.size(); i < with.size(); ++i) {
+                const char c = path[from + i];
+                if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != with[i]) return false;
+            }
+            return true;
+        };
+        return ends("\\windows\\system32\\amsi.dll") || ends("\\windows\\syswow64\\amsi.dll");
+    }
+    static bool read(void* to, u64 from, u64 size) {
+        const iovec mine{to, size}, there{reinterpret_cast<void*>(from), size};
+        return from && process_vm_readv(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
+    }
+    static bool write(u64 to, const void* from, u64 size) {
+        const iovec mine{const_cast<void*>(from), size}, there{reinterpret_cast<void*>(to), size};
+        return to && process_vm_writev(getpid(), &mine, 1, &there, 1, 0) == static_cast<ssize_t>(size);
+    }
+    // Text up to its zero, page by page, as it may end where the memory does.
+    static std::string text(u64 from, u64 most, u64& full) {
+        std::string out;
+        full = 0;
+        char part[4096];
+        for (u64 at = from; at && full < 64u << 20;) {
+            const u64 size = 4096 - (at & 4095);
+            if (at & 1 || !read(part, at, size)) break;
+            u64 n = 0;
+            while (n < size && (part[n] || part[n + 1])) n += 2;
+            if (out.size() < most) out.append(part, std::min(n, most - out.size()));
+            full += n, at += size;
+            if (n < size) break;
+        }
+        return out;
+    }
+
+    u32 answer(u32 which, const u64* a, u64 slot) {
+        std::lock_guard lk(mu_);
+        if (which == kInitialize) return begin(a[0], a[1], slot);
+        if (which == kUninitialize || which == kClose) return 0;
+        u32 magic = 0;
+        u64 app_at = 0, full = 0;
+        const bool good = read(&magic, a[0], 4) && magic == kMagic && read(&app_at, a[0] + slot, slot) && app_at;
+        if (which == kOpen) {
+            const u64 session = ++sessions_;
+            return good && write(a[1], &session, slot) ? 0 : kInvalid;
+        }
+        // What it holds is kept even when the program spoiled the context, which is then told, as Windows does.
+        const std::string app = text(app_at, kMostNames, full);
+        const u64 name_at = which == kScanString ? a[2] : a[3], result_at = which == kScanBuffer ? a[5] : a[4];
+        const std::string name = text(name_at, kMostNames, full);
+        std::string body;
+        full = 0;
+        if (which == kScanString) body = text(a[1], kMostOfOne, full);
+        else if (a[1] && a[2]) {
+            full = a[2];
+            body.resize(std::min<u64>(full, kMostOfOne));
+            const iovec mine{body.data(), body.size()}, there{reinterpret_cast<void*>(a[1]), body.size()};
+            const ssize_t n = process_vm_readv(getpid(), &mine, 1, &there, 1, 0);
+            body.resize(n > 0 ? static_cast<size_t>(n) : 0);
+        }
+        if (full) put(which == kScanString ? kString : which == kNotify ? kOperation : kBuffer, app, name, body, full);
+        const u32 nothing_found = 1;  // AMSI_RESULT_NOT_DETECTED
+        return good && full && write(result_at, &nothing_found, 4) ? 0 : kInvalid;
+    }
+
+    // HAMSICONTEXT: the mark, the name of the program, something that is not null, the number of the session.
+    u32 begin(u64 name_at, u64 to, u64 slot) {
+        u64 full = 0;
+        std::string app = text(name_at, kMostNames - 64, full);
+        if (app.empty() || !to) return kInvalid;
+        if (!table_) {
+            u64 base = 0, size = kSlots * kSlot;
+            if (!nt_success(AddressSpace::get().allocate(base, size, 0x3000, 4))) return kNoMemory;
+            table_ = base;
+        }
+        size_t n = static_cast<size_t>(std::find(apps_.begin(), apps_.end(), app) - apps_.begin());
+        if (n == apps_.size() && n == kSlots) --n;
+        else if (n == apps_.size()) apps_.push_back(app);
+        const u64 at = table_ + n * kSlot, name_there = at + 32;
+        app.append(2, 0);
+        u8 context[32] = {};
+        std::memcpy(context, &kMagic, 4), std::memcpy(context + slot, &name_there, slot), std::memcpy(context + 2 * slot, &name_there, slot);
+        return write(name_there, app.data(), app.size()) && write(at, context, sizeof context) && write(to, &at, slot) ? 0 : kNoMemory;
+    }
+
+    void put(Kind kind, const std::string& app, const std::string& name, const std::string& body, u64 full) {
+        if (full_ && kind != kChanged) return;
+        if (kind != kChanged && !seen_.insert(std::hash<std::string>{}(name + body) ^ full).second) return;  // the same again
+        if (file_ < 0) {
+            const char* path = std::getenv("SABLE_SCRIPTS");
+            const int f = path ? ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+            if (f < 0) return;
+            file_ = ::fcntl(f, F_DUPFD_CLOEXEC, 400);
+            if (file_ < 0) file_ = f;
+            else ::close(f);
+        }
+        Given g{0x4E414353, kind, now(), static_cast<u32>(process().pid), static_cast<u32>(t_self ? t_self->tid : 0),
+                static_cast<u32>(app.size()), static_cast<u32>(name.size()), static_cast<u32>(std::min<u64>(full, ~0u)), static_cast<u32>(body.size())};
+        if (body.size() > left_ || seen_.size() > 4096) g.kind = kNoMore, g.app = g.name = g.full = g.kept = 0, full_ = true;
+        else left_ -= static_cast<u32>(body.size());
+        // At once, so that what several processes write does not mix.
+        const iovec all[4] = {{&g, sizeof g}, {const_cast<char*>(app.data()), g.app}, {const_cast<char*>(name.data()), g.name},
+                              {const_cast<char*>(body.data()), g.kept}};
+        [[maybe_unused]] const ssize_t n = ::writev(file_, all, 4);
+    }
+
+    std::mutex mu_;
+    std::map<u64, u32> places_;
+    std::vector<std::string> apps_;
+    std::set<u64> seen_;
+    u64 table_ = 0, sessions_ = 0;
+    int file_ = -1;
+    u32 left_ = 4u << 20;
+    bool full_ = false;
+};
+
 // The guest's init makes this file when the time is over, and waits a little before it ends all.
 void* wait_for_stop(void*) {
     const char* path = std::getenv("SABLE_STOP");
     const timespec tenth{0, 100000000};
     while (::access(path, F_OK)) nanosleep(&tenth, nullptr);
+    Scans::get().finish();
     Memory::get().finish(kStopped);
     return nullptr;
 }
@@ -453,7 +658,7 @@ Observation::Observation(u32 ssn, const char* name, Call& c) : c_(c) {
             keep = c.arg(0) != 0;  // 0 only ends the other threads
             o->number("self", c.arg(0) == ~0ull);
             o->number("code", c.arg32(1));
-            if (keep && c.arg(0) == ~0ull) Memory::get().finish(kAtExit), o->write(0, false);  // it does not come back
+            if (keep && c.arg(0) == ~0ull) Scans::get().finish(), Memory::get().finish(kAtExit), o->write(0, false);  // it does not come back
             break;
         case What::Ioctl: {
             auto f = handles().get(c.arg(0));
@@ -612,6 +817,16 @@ void Observation::done(u32 status) {
     if (std::exchange(c_.th->bad_pointer, bad_before)) o.unreadable = true;
     o.write(status, true);
     o_.reset();
+}
+
+void observe_image(const std::string& path, u64 base) { Scans::get().mapped(path, base); }
+
+bool observe_call(ucontext_t* uc) {
+#ifdef __x86_64__
+    return Scans::get().call(uc);
+#else
+    return false;
+#endif
 }
 
 void observe_point_set(const std::string& name, u64 at) {

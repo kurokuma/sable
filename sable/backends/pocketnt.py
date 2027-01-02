@@ -23,7 +23,7 @@ ARCHIVE_SHA256 = {
     "arm64": "ac17386b69286150810ba31409add62defe16c492defdce6eaba96eb101d3a04",
 }
 # runtime/patch の内容。変更したら tests/unit/test_runtime_patch.py が正しい値を示す
-OBSERVER_SHA256 = "e8a357c7f564f2ddf554951cbe3b6e0817aa861e70dbd3ca5f390a3e8f27fd29"
+OBSERVER_SHA256 = "2343aaca9d81373f30b531b7cce04b1e91892c608ff614dd4c4b257d533f6b0f"
 RESERVE = 512 << 20
 
 
@@ -49,6 +49,7 @@ class PocketNT:
             debugger_observation=Availability.unsupported if blocked else Availability.partial,
             limitations=[*blocked, "NTイベントは主要なファイル・レジストリ・プロセス・通信の呼出しだけを記録する",
                          "Win32 APIの呼出しは観測しない",
+                         "スクリプトの内容は、PowerShell、JScript、VBScript、.NETが検査へ渡したものだけ。cmd.exeは渡さない",
                          "プロセスインジェクションは試みを記録するが、ほかのプロセスでのスレッドの開始は実行部品が対応していない",
                          "デバッガ観測は、diagnosticで、登録済みfixtureの決まった公開関数に着いたことを読み取るだけ。"
                          "命令トレースと、Prism（macOS ARM64）経由の観測には対応しない"],

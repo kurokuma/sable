@@ -43,7 +43,7 @@ const GROUPS = { "すべて": () => true, "進行中": (j) => active(j), "完了
 const SOURCES = { fixture: "登録済み", upload: "アップロード", archive: "暗号化ZIP", url: "URL" };
 const PROFILES = { static: "静的解析", standard: "VMで実行", diagnostic: "VMで実行（デバッガ観測）" };
 const CATEGORIES = { process: "プロセス", file: "ファイル", registry: "レジストリ", network: "通信", memory: "メモリ", debug: "デバッガ", runner: "実行基盤" };
-const WORDS = { start: "開始", create: "作成", terminate: "終了", open: "開く", read: "読込み", write: "書込み", delete: "削除",
+const WORDS = { start: "開始", evaluate: "スクリプトの実行", create: "作成", terminate: "終了", open: "開く", read: "読込み", write: "書込み", delete: "削除",
   undelete: "削除の取消し", rename: "改名", resize: "サイズ変更", overwrite: "上書き", supersede: "置換え", set_value: "値の設定",
   open_process: "ほかのプロセスを開く", write_process: "ほかのプロセスへの書込み", allocate_in_process: "ほかのプロセスでの領域確保",
   protect_in_process: "ほかのプロセスの保護の変更", map_into_process: "ほかのプロセスへの対応づけ", unmap_in_process: "ほかのプロセスの対応づけの解除",
@@ -86,10 +86,25 @@ function choose(way) {
 }
 $("ways").onclick = (e) => e.target.dataset.way && choose(e.target.dataset.way);
 
+// 選んだファイルの種類。先頭だけを読み、見せるためにだけ使う。実際の判定はサーバーが行う
+async function typeOf(f) {
+  const v = new DataView(await f.slice(0, 4096).arrayBuffer()), u16 = (at) => at + 2 <= v.byteLength ? v.getUint16(at, true) : 0;
+  const ends = f.name.toLowerCase().match(/\.(bat|cmd|js|jse|vbs|vbe|wsf|ps1)$/);
+  if (u16(0) === 0x4b50) return "ZIP";
+  if (u16(0) !== 0x5a4d) return ends ? `スクリプト（${ends[1]}）` : "その他";
+  const at = v.byteLength >= 64 ? v.getUint32(60, true) : 0, cpu = { 0x8664: "x64", 0x14c: "x86", 0xaa64: "ARM64" }[u16(at + 4)];
+  return u16(at) !== 0x4550 ? "MZ" : `${u16(at + 22) & 0x2000 ? "DLL" : "EXE"}${cpu ? `（${cpu}）` : ""}`;
+}
 function pick(list) {
   files = [...list];
   const large = files.filter((f) => f.size > policy.max_upload_bytes);
-  $("picked").replaceChildren(...files.map((f) => h("li", {}, h("div", { className: "grow" }, f.name), h("span", {}, size(f.size)))));
+  const marks = files.map(() => h("span", { className: "badge" }));
+  $("picked").replaceChildren(...files.map((f, n) => h("li", {}, h("div", { className: "grow" }, f.name), marks[n], h("span", {}, size(f.size)))));
+  $("way-file").classList.remove("has-dll");
+  files.forEach(async (f, n) => {
+    marks[n].textContent = await typeOf(f);
+    if (files[n] === f && /^(DLL|ZIP)/.test(marks[n].textContent)) $("way-file").classList.add("has-dll");
+  });
   $("picked").hidden = !files.length;
   $("send-file").disabled = !files.length || large.length > 0;
   say(large.length ? `${large[0].name} は上限の${size(policy.max_upload_bytes)}を超えています` : "");
@@ -116,7 +131,7 @@ function offerRun(form) {
     "静的解析だけを行います。投入した検体の実行は、この機器では承認されていません（sable execution allow）。");
   const more = h("div", { className: "row", hidden: true },
     h("label", { className: "field grow" }, "引数", h("input", { name: "arguments", maxLength: 2048, autocomplete: "off", spellcheck: false, placeholder: '必要な場合だけ。例: /silent "C:\\my folder"' })),
-    h("label", { className: "field" }, "DLLで呼ぶ関数", h("input", { name: "entry", maxLength: 512, autocomplete: "off", spellcheck: false, placeholder: "自動。名前か #番号" })),
+    h("label", { className: "field for-dll" }, "DLLで呼ぶ関数", h("input", { name: "entry", maxLength: 512, autocomplete: "off", spellcheck: false, placeholder: "自動。名前か #番号" })),
     h("label", { className: "field" }, "実行時間の上限", h("select", { name: "seconds" }, [60, 30, 15].map((n) => h("option", { value: n }, `${n}秒`)))));
   box.onchange = () => { more.hidden = !box.checked; };
   $(form).querySelector(".run").replaceChildren(h("label", {}, box, " 使い捨てのVMで実行する"), more, note);
@@ -189,10 +204,11 @@ function rows() {
     b.setAttribute("aria-pressed", name === group);
     return b;
   }));
-  const from = $("job-source").value, how = $("job-profile").value, since = Number($("job-since").value);
-  const shown = jobs.filter((j) => GROUPS[group](j) && (!from || j.source === from) && (!how || j.profile === how) && (!since || Date.now() - new Date(j.created) < since * 3600000));
+  const from = $("job-source").value, how = $("job-profile").value, type = $("job-type").value, since = Number($("job-since").value);
+  const shown = jobs.filter((j) => GROUPS[group](j) && (!from || j.source === from) && (!how || j.profile === how) && (!type || (j.file_type ?? "").startsWith(type)) && (!since || Date.now() - new Date(j.created) < since * 3600000));
   $("jobs").replaceChildren(...shown.map((j) => h("tr", { onclick: () => { location.hash = `#/job/${j.job_id}`; } }, pickBox(j),
     h("td", {}, h("a", { href: `#/job/${j.job_id}` }, title(j)), h("small", { className: "mono" }, j.sample_sha256.slice(0, 16))),
+    h("td", { className: "w" }, j.file_type || "—"),
     h("td", { className: "w" }, SOURCES[j.source]), h("td", { className: "w" }, PROFILES[j.profile]),
     h("td", {}, badge(j), j.reason && h("small", {}, j.reason)),
     h("td", { className: "w" }, new Date(j.created).toLocaleString("ja-JP")),
@@ -216,7 +232,7 @@ async function list() {
   if (jobs.some(active) && !$("home").hidden) timer = setTimeout(guard(list), 1000);
 }
 $("job-search").oninput = () => { clearTimeout(timer); timer = setTimeout(guard(list), 250); };
-for (const [id, all, names] of [["job-source", "投入元: すべて", SOURCES], ["job-profile", "解析方法: すべて", PROFILES], ["job-since", "期間: すべて", { 1: "1時間以内", 24: "24時間以内", 168: "7日以内", 720: "30日以内" }]]) {
+for (const [id, all, names] of [["job-type", "種類: すべて", { EXE: "EXE", DLL: "DLL", "スクリプト": "スクリプト", ZIP: "ZIP", "その他": "その他" }], ["job-source", "投入元: すべて", SOURCES], ["job-profile", "解析方法: すべて", PROFILES], ["job-since", "期間: すべて", { 1: "1時間以内", 24: "24時間以内", 168: "7日以内", 720: "30日以内" }]]) {
   $(id).replaceChildren(h("option", { value: "" }, all), ...Object.entries(names).map(([k, v]) => h("option", { value: k }, v)));
   $(id).onchange = rows;
 }
@@ -227,9 +243,9 @@ $("more").onclick = guard(async () => { wanted += 50; await list(); });
 let current = null, ix = null, film = { urls: [], timer: 0, number: 1 };
 
 const time = (ns) => ix.at(ns);
-const contentOf = (p) => p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
+const contentOf = (p) => p.text ?? p.data_text ?? p.data_hex ?? (p.operation === "terminate" ? `終了コード ${p.code}` : p.command ?? p.target ??
   (p.operation === "keep" ? `${size(p.size)} ${p.protect}` : ""));
-const targetOf = (p) => (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? p.path ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
+const targetOf = (p) => (p.process === undefined ? "" : `PID ${p.process} `) + (p.point ?? (p.operation === "evaluate" ? p.name || p.host : p.path) ?? p.address ?? (p.destination ? `${p.destination}:${p.destination_port}` : "")) + (p.value === undefined ? "" : ` [${p.value}]`);
 const verb = (e) => WORDS[e.parameters.operation] ?? ({ guest_start: "VM開始", guest_stop: "VM終了", debug_point_set: "観測点の設置", debug_point: "観測点に到達", yara_match: "ルールに一致" })[e.action] ?? e.action.replace(/^(\w+)_flow$/, (_, p) => `${p.toUpperCase()}の通信`);
 const loud = (e) => !QUIET.has(e.parameters.operation);
 
@@ -243,6 +259,7 @@ const TABS = {
     ["パス", (a) => a.name], ["大きさ", (a) => size(a.size), "n"],
     ["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明（実行部品を含む）" : `展開（${a.method}）`],
     ["SHA-256", (a) => mono(a.sha256)]], saved(r), [["由来", (a) => a.kind === "dropped" ? "検体が書込み" : a.kind === "guest_file" ? "不明" : "展開"]], "保存したファイルはありません"))],
+  scripts: ["スクリプト", (r) => r.scripts.length, scripts],
   static: ["静的解析", () => null, statics],
   memory: ["メモリ", (r) => r.memory.length, memory],
   debug: ["デバッガ", (r) => r.debug.length, debug],
@@ -267,14 +284,14 @@ function overview(r) {
       kind("ファイル操作", "file"), kind("レジストリ操作", "registry"), tile("通信", "network", r.network.filter((f) => !f.relay).length, open("network")),
       tile("画面", "screen", r.screenshots.length, open("screens")), tile("保存ファイル", "file", saved(r).length, open("files")), tile("抽出した設定", "config", found(r).length, open("intel"))),
     x && panel("いつ、何をしたか", timeline(ix, mine.filter(loud), { onpick: (c, from, to) => explore({ kinds: c ? [c] : [], from, to }) })),
-    x && panel("プロセスツリー", processMap(ix, { onpick: (pid, c) => explore({ pid, kinds: c ? [c] : [] }), onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
+    x && panel("プロセスツリー", processTree(ix, { onpick: showProcess, onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
     h("div", { className: "cards" }, panel(`検出したもの（${hits.length}）`, hits.length ? h("ul", { className: "list" }, hits.slice(0, 30).map((m) => h("li", {},
       ix.rules.has(m.rule) ? h("button", { type: "button", className: "link", title: "根拠の記録を見る", onclick: () => explore({ rule: m.rule, changes: false }) }, m.rule) : m.rule,
       h("small", {}, [ENGINES[m.engine], m.description, m.attack.join("、"), m.synthetic && "試験用ルール"].filter(Boolean).join(" · "))))) :
       empty("一致したルールはありません"), h("p", { className: "note" }, "良性・悪性の判定はしていません。")),
     r.attack_mapping.length ? panel("ATT&CKの候補", attackMap(r.attack_mapping, (rule) => explore({ rule, changes: false }), ix.rules)) : null,
     r.screenshots.length ? panel("最後の画面", lastShot(r)) : null,
-    panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["投入元", SOURCES[r.job.source]],
+    panel("解析の条件", facts([["検体", `${r.sample.name}（${size(r.sample.size)}）`], ["種類", r.job.file_type], ["投入元", SOURCES[r.job.source]],
       ["取得元", r.sample.origin], ["スクリプトの起動", x?.script && `${x.script.host}に渡した`], ["引数", x?.requested?.arguments], ["実行時間の上限", x?.requested && `${x.requested.seconds}秒`], ["DLLの起動", x?.library && `rundll32.exeで${x.library.export ? `関数${x.library.export}を呼んだ` : "読み込んだ（呼べる関数がない）"}`], ["実行", x ? `${reasons[x.stop_reason] ?? x.stop_reason}（終了コード ${x.exit_code ?? "なし"}）` : "していない（静的解析のみ）"],
       ["標準出力", x?.stdout], ["VMの破棄", x && (x.cleanup.status === "vm_destroyed" ? "確認済み" : x.cleanup.status)],
       ["記録", o && (o.complete ? `欠落なし（${o.events}件）` : `不完全: ${o.reason ?? `欠落${o.missing}、不正${o.malformed}、省略${o.omitted}、パケット損失${o.packets_lost}`}`)],
@@ -291,11 +308,38 @@ function lastShot(r) {
   return h("button", { type: "button", className: "shot", title: "コマ送りで見る", onclick: open("screens") }, image);
 }
 
+let focus = null; // プロセスの画面で選んでいるPID
+const showProcess = (pid) => { focus = pid; if (location.hash.endsWith("/processes")) draw("processes"); else open("processes")();
+  const pane = $("tab").querySelector(".detail-pane"); // 幅が狭いと詳細はツリーの下に来る
+  if (pane && innerWidth <= 768) pane.scrollIntoView({ block: "start" }); };
 function processes(r) {
   if (!r.execution) return empty("静的解析だけなので、プロセスの記録はありません");
-  return h("div", { className: "stack" }, panel(null, processMap(ix, { selected: view.pid,
-    onpick: (pid, c) => explore({ pid, kinds: c ? [c] : [] }), onrule: (rule, pid) => explore({ rule, pid, changes: false }) })),
-  h("p", { className: "note" }, "右の帯は動いていた期間です。名前や項目を押すと、その記録だけを表示します。件数に、読み取りと参照は含みません。"));
+  const first = [...ix.processes.values()].filter((p) => p.start !== null && !p.service).sort((a, b) => a.start - b.start)[0];
+  const p = ix.processes.get(focus) ?? first;
+  const tree = processTree(ix, { selected: p?.pid, onpick: showProcess, onrule: (rule, pid) => explore({ rule, pid, changes: false }) });
+  return h("div", { className: "stack" }, h("p", { className: "note" }, "上から下へ、起動した順に並びます。線は親子を表し、細い帯は動いていた期間です。押すと詳細を表示します。"),
+    h("div", { className: "edr" }, h("section", { className: "panel" }, h("h2", {}, "プロセスツリー"), tree), p && details(r, p)));
+}
+function details(r, p) {
+  const mine = r.behavior.filter((e) => e.subject.process_id === p.pid), parent = ix.processes.get(p.parent);
+  const kids = [...ix.processes.values()].filter((k) => k.parent === p.pid && k.pid !== p.pid);
+  const link = (x) => h("button", { type: "button", className: "link", onclick: () => showProcess(x.pid) }, `${x.name || "名前は不明"}（PID ${x.pid}）`);
+  const did = (c) => [...new Map(mine.filter((e) => e.category === c && loud(e) && e.outcome === "success").map((e) => [`${verb(e)} ${targetOf(e.parameters)}`, e])).entries()];
+  const part = (name, c, items, show) => items.length > 0 && h("div", {}, h("h3", {}, `${name}（${items.length}）`), h("ul", { className: "list" }, items.slice(0, 8).map((x) => h("li", {}, show(x)))),
+    c && h("button", { type: "button", className: "quiet", onclick: () => explore({ pid: p.pid, kinds: [c] }) }, "記録をすべて見る"));
+  const flows = r.network.filter((f) => f.related_process_id === p.pid), names = new Map(r.network.flatMap((f) => f.dns.flatMap((m) => m.answers.map((a) => [a.value, m.questions[0]?.name]))));
+  return h("section", { className: "panel detail-pane", ariaLabel: "選んだプロセスの詳細" },
+    h("div", { className: "title" }, icon("process"), h("h2", {}, p.name || "名前は不明"), h("small", {}, `PID ${p.pid}`)),
+    h("div", {}, h("h3", {}, "コマンドライン"), h("pre", { className: "command" }, p.command || "記録なし")),
+    facts([["実行ファイル", p.path && mono(p.path.replace("\\??\\", ""))], ["親", parent ? link(parent) : p.parent === null ? "なし（検体の起動）" : `PID ${p.parent}`],
+      ["子", kids.length ? h("span", { className: "links-list" }, kids.map(link)) : "なし"],
+      ["開始", p.start === null ? "記録なし" : seconds(p.start)], ["終了", p.stop === null ? "記録なし（止められたか、動き続けた）" : `${seconds(p.stop)}、終了コード ${p.code ?? "不明"}`]]),
+    part("検出", null, [...p.rules], (x) => h("button", { type: "button", className: "link", onclick: () => explore({ rule: x, pid: p.pid, changes: false }) }, x)),
+    part("起動に失敗したもの", null, p.failed, (x) => mono(x)),
+    part("スクリプト", null, r.scripts.filter((s) => s.process_id === p.pid), (s) => h("button", { type: "button", className: "link mono", onclick: open("scripts") }, (s.text ?? "（プログラム）").slice(0, 160))),
+    part("通信", null, flows, (f) => [`${f.protocol.toUpperCase()} ${names.get(f.destination) ?? f.destination}:${f.destination_port}`, h("small", {}, `送信 ${size(f.sent_bytes)}、受信 ${size(f.received_bytes)}`)]),
+    part("ファイル", "file", did("file"), ([x]) => mono(x)), part("レジストリ", "registry", did("registry"), ([x]) => mono(x)),
+    h("button", { type: "button", onclick: () => explore({ pid: p.pid }) }, "このプロセスの挙動を見る"));
 }
 
 // 画面のコマ送り。再生の間隔は記録どおりとし、長い静止だけを短くする。
@@ -501,6 +545,7 @@ function everywhere(r, text) {
     ["検出", r.matches.filter((m) => m.status === "match" && has(JSON.stringify(m))), (m) => [m.rule, m.description], open("overview")],
     ["ファイル", saved(r).filter((a) => has(`${a.name} ${a.sha256}`)), (a) => [a.name, a.sha256], open("files")],
     ["設定とIOC", [...found(r).filter((c) => has(JSON.stringify(c))).map((c) => [c.parser_id, c.CNCs.join("、")]), ...r.ioc_candidates.filter((i) => has(i.value)).map((i) => [i.value, i.type])], (x) => x, open("intel")],
+    ["スクリプト", r.scripts.filter((s) => has(`${s.host}\n${s.name}\n${s.text ?? ""}`)), (s) => [(s.text ?? s.name).slice(0, 200), `${s.host.split("_")[0]} PID ${s.process_id}`], open("scripts")],
     ["文字列", (r.static.strings?.strings ?? []).filter((x) => has(x.value)), (x) => [x.value, `0x${x.offset.toString(16)}`], open("static")]].filter(([, l]) => l.length);
   return h("div", { className: "stack" }, sets.length ? sets.map(([name, list, show, go]) => panel(`${name}（${list.length}）`, h("ul", { className: "list" }, list.slice(0, 8).map((x) => {
     const [a, b] = show(x);
@@ -547,6 +592,24 @@ function statics(r) {
     (s.containers ?? []).map((c) => [h("h2", {}, "ZIPの中身"), table([["名前", (m) => m.name], ["大きさ", (m) => size(m.size ?? m.declared_size), "n"],
       ["状態", (m) => m.status === "ok" ? (m.duplicate ? "重複" : "展開") : m.status], ["SHA-256", (m) => mono(m.sha256)]], c.members)]),
     h("div", { className: "bar" }, h("h2", {}, `文字列（${strings.length}）`), word), out);
+}
+
+function scripts(r) {
+  const c = r.coverage.scripts, word = h("input", { type: "search", placeholder: "内容を絞る", ariaLabel: "内容を絞る" }), out = h("div", { className: "stack" });
+  const notes = [r.errors.filter((e) => e.component === "scripts").map((e) => e.message).join("。"), c?.windows_own > 0 && `Windows自身の内容${c.windows_own}件は省いています。`].filter(Boolean);
+  if (!r.scripts.length) return empty([r.execution ? "検査へ渡された内容はありません。" : "VMで実行すると、実行の直前のスクリプトを記録します。", ...notes].join(""));
+  const draw = () => {
+    const list = r.scripts.filter((s) => `${s.host}\n${s.name}\n${s.text ?? ""}\n${s.rules.join("\n")}`.toLowerCase().includes(word.value.toLowerCase()));
+    out.replaceChildren(...(list.length ? list.map((s, n) => h("details", { className: "panel", open: n < 5 },
+      h("summary", {}, `${s.order}. ${s.host.split("_")[0] || "不明なプログラム"}`, h("small", {}, ` PID ${s.process_id}、${time(s.monotonic_ns).toFixed(0)} ms、${size(s.size)}${s.complete ? "" : "（先頭だけ）"}${s.name ? `、${s.name}` : ""}`),
+        s.rules.map((x) => h("span", { className: "badge bad" }, x))),
+      s.text === null ? h("p", {}, s.program ? "実行形式のプログラムです。静的解析の結果はルールと設定にあります。" : "文章として読めない内容です。", h("small", { className: "mono" }, s.sha256)) : h("pre", { className: "script" }, s.text),
+      s.text_cut && h("p", { className: "note" }, "長いため、画面には先頭だけを表示しています。"))) : [empty("該当する内容はありません")]));
+  };
+  word.oninput = debounce(draw);
+  draw();
+  return h("div", { className: "stack" }, h("p", { className: "note" }, "PowerShell、JScript、VBScript、.NETが、実行の直前にWindowsの検査へ渡した内容です。難読化を解いた後の文字列が読めます。JScriptとVBScriptでは、プログラムの起動などの直前に、それまでの呼出しと引数の一覧が渡されます。"),
+    notes.length > 0 && h("p", { className: "note" }, notes.join("")), h("div", { className: "bar" }, h("h2", {}, `内容（${r.scripts.length}）`), word), out);
 }
 
 function memory(r) {
@@ -686,6 +749,7 @@ async function report(id, tab) {
   if (!location.hash.startsWith(`#/job/${id}`)) return;
   current = r;
   ix = indexOf(r);
+  focus = null;
   draw(tab);
 }
 

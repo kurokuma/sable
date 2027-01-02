@@ -256,6 +256,17 @@ def is_library(data: bytes) -> bool:
     return bool(int.from_bytes(_headers(data)[22:24], "little") & 0x2000)
 
 
+def file_type(data: bytes, name: str = "") -> str:
+    """一覧で見分けるための種類。"""
+    if head := _headers(data):
+        cpu = machine(data) or {b"\x64\xaa": "ARM64"}.get(head[4:6])
+        native = int.from_bytes(head[92:94], "little") == 1
+        return ("ドライバー" if native else "DLL" if is_library(data) else "EXE") + (f"（{cpu}）" if cpu else "")
+    if suffix := script(name, data):
+        return f"スクリプト（{suffix[1:]}）"
+    return "ZIP" if data[:4] == b"PK\x03\x04" else "PDF" if data[:5] == b"%PDF-" else "その他"
+
+
 def why_not_runnable(data: bytes, name: str = "") -> str | None:
     """VMで実行できる形か。動くことの保証ではなく、明らかに動かないものを先に断る。"""
     if script(name, data):

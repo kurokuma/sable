@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from sable.core import store as storing
 from sable.core.controller import Controller, Rejected
-from sable.core.fixtures import RunOptions, why_not_runnable
+from sable.core.fixtures import RunOptions, file_type, why_not_runnable
 from sable.core.models import Cleanup, ExecutionResult, JobState
 from sable.core.store import StoreError
 from sable.processing import behavior
@@ -300,3 +300,11 @@ def test_cut_notice_is_a_known_frame():
     d = protocol.Decoder()
     frame = protocol.HEADER.pack(protocol.MAGIC, protocol.Kind.CUT, 0, 1) + bytes([protocol.Kind.EVENTS])
     assert d.feed(frame) == [(protocol.Kind.CUT, bytes([7]))]
+
+
+@pytest.mark.case("FMT-04", "L0")
+def test_kind_of_sample_is_named(allow):
+    dll, exe = allow.resolve("F27", "x64").read(), allow.resolve("F00", "x86").read()
+    assert file_type(dll, "a.exe") == "DLL（x64）" and file_type(exe) == "EXE（x86）"
+    assert file_type(b"echo", "a.BAT") == "スクリプト（bat）" and file_type(b"echo", "a.txt") == "その他"
+    assert file_type(b"PK\x03\x04", "a.zip") == "ZIP" and file_type(b"MZ") == "その他"

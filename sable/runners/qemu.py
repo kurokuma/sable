@@ -104,7 +104,17 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
     limits = spec.limits
     sinks = {
         k: bytearray()
-        for k in (Kind.STDOUT, Kind.STDERR, Kind.TRACE, Kind.EVENTS, Kind.PCAP, Kind.SCREEN, Kind.FILES, Kind.MEMORY)
+        for k in (
+            Kind.STDOUT,
+            Kind.STDERR,
+            Kind.TRACE,
+            Kind.EVENTS,
+            Kind.PCAP,
+            Kind.SCREEN,
+            Kind.FILES,
+            Kind.MEMORY,
+            Kind.SCRIPTS,
+        )
     }
     clocks: list[tuple[int, int, int]] = []
     cut: list[str] = []
@@ -219,7 +229,7 @@ def run(spec: VMSpec, cancel: threading.Event | None = None, boot_grace: float =
         started=started, stop_reason=stop, exit_code=exit_code, stdout=bytes(sinks[Kind.STDOUT]),  # type: ignore[arg-type]
         stderr=bytes(sinks[Kind.STDERR]), trace=bytes(sinks[Kind.TRACE]),
         events=bytes(sinks[Kind.EVENTS]), pcap=bytes(sinks[Kind.PCAP]), screen=bytes(sinks[Kind.SCREEN]),
-        files=bytes(sinks[Kind.FILES]), memory=bytes(sinks[Kind.MEMORY]),
+        files=bytes(sinks[Kind.FILES]), memory=bytes(sinks[Kind.MEMORY]), scripts=bytes(sinks[Kind.SCRIPTS]),
         clock_start=clocks[0][:2] if clocks else None, clock_end=clocks[1][:2] if len(clocks) > 1 else None,
         packets_lost=clocks[-1][2] if clocks else 0, truncated=dropped > 0,
         dropped_frames=dropped, cut=cut, vm_start_ms=vm_start_ms, metrics=metrics, cleanup=cleanup,

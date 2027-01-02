@@ -21,6 +21,7 @@ from .fixtures import (
     Resolved,
     RunOptions,
     Uploaded,
+    file_type,
     why_not_runnable,
 )
 from .models import (
@@ -99,6 +100,7 @@ class Controller:
             self.store.audit("submission_rejected", fixture_id=fixture_id[:64], profile=profile, reason=str(e))
             raise Rejected(str(e)) from None
         job = Job(fixture_id=fixture_id, variant=sample.variant, sample_sha256=sample.sha256, profile=profile,
+                  file_type=file_type(sample.read(), sample.name),
                   points=chosen)  # fmt: skip
         self.store.add_job(job, sample.size)
         self.store.audit("accepted", job.job_id, fixture=fixture_id, sha256=sample.sha256, profile=profile,
@@ -137,6 +139,7 @@ class Controller:
         jobs = []
         for s in samples:
             job = Job(fixture_id=UPLOAD, variant=s.variant, name=s.name, source=s.source, sample_sha256=s.sha256,
+                      file_type=file_type(s.read(), s.name),
                       profile=Profile.standard if s.execute else Profile.static)  # fmt: skip
             self.store.add_job(job, s.size)
             self.store.audit("accepted", job.job_id, sha256=s.sha256, profile=job.profile, name=s.name,
@@ -272,6 +275,7 @@ class Controller:
             pipeline.observe(jid, execution, found, sample.network)
             pipeline.dropped(jid, sample.sha256, execution, limits.max_artifacts, found)
             pipeline.screens(jid, execution, found)
+            pipeline.scripts(jid, sample.sha256, execution, found)
             pipeline.memories(jid, execution, found)
             pipeline.signatures(found)
             pipeline.debugger(job.points, found)
@@ -286,6 +290,7 @@ class Controller:
         report = self._report(job, sample, limits, found, execution)
         report.network, report.screenshots = found.network, found.screenshots
         report.memory, report.debug = found.memory, found.debug
+        report.scripts = found.scripts
         report.job = self.store.get_job(jid).model_copy(update={"state": final, "reason": reason, "updated": utcnow()})
         self.store.put_blob(data)
         for blob in found.blobs:

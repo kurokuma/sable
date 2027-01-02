@@ -25,6 +25,11 @@ private:
     std::unique_ptr<Observed> o_;
 };
 
+// amsi.dll, to which Windows hands scripts before they run: its functions are answered here, and what they are given goes to the file
+// that SABLE_SCRIPTS names. Off without it.
+void observe_image(const std::string& path, u64 base);
+bool observe_call(ucontext_t* uc);  // true if the int 3 was at one of them: the thread is then back at its caller
+
 // The places that POCKETNT_BREAK names (x64). debug.cpp keeps an int 3 there and runs the instruction that it stands for, so the program
 // goes its own way. These two only read.
 void observe_point_set(const std::string& name, u64 at);

@@ -1,5 +1,6 @@
 """スクリプト、引数、HTTPSの中身。実機のVMで、ここに書いた無害なスクリプトと登録済みの検体だけを動かす。"""
 
+import base64
 import os
 
 import pytest
@@ -21,6 +22,23 @@ SCRIPTS = {
             'WScript.Echo("SABLE_" + WScript.Arguments(0) + "_" + WScript.Arguments(1)); WScript.Quit(7);\r\n',
     "a.ps1": '$p = Join-Path $env:TEMP "sable_script.txt"\r\n[IO.File]::WriteAllText($p, "SABLE")\r\n'
              '[IO.File]::Delete($p)\r\nWrite-Output "SABLE_$($args[0])_$($args[1])"\r\nexit 7\r\n',
+}  # fmt: skip
+B64 = base64.b64encode('Write-Output "SABLE_B64"'.encode("utf-16-le")).decode()
+ASSEMBLY = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\Accessibility.dll"
+HIDDEN = {  # 元の文には現れず、動かして初めてできる文字列
+    "a.ps1": ("$a='Write-Out'; Invoke-Expression ($a + 'put SABLE_' + 'INNER')\r\n"
+              f"$b = [Convert]::FromBase64String('{B64}')\r\n"
+              "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString($b)))\r\n",
+              ["Write-Output SABLE_INNER", 'Write-Output "SABLE_B64"'], "PowerShell"),
+    "a.js": ("eval(\"WScript.Echo('SABLE_\" + \"INNER')\");\r\n"
+             "new ActiveXObject('WScript.Shell').Run('cmd.exe /c ec' + 'ho SABLE_RUN', 0, true);\r\n",
+             ['IHost.Echo("SABLE_INNER")', 'Run("cmd.exe /c echo SABLE_RUN"'], "JScript"),
+    "a.vbs": ('Execute "WScript.Echo ""SABLE_" & "INNER"""\r\n'
+              'CreateObject("WScript.Shell").Run "cmd.exe /c ec" & "ho SABLE_RUN", 0, True\r\n',
+              ['WScript.Echo "SABLE_INNER"', 'Run("cmd.exe /c echo SABLE_RUN"'], "VBScript"),
+    "a.bat": ("@C:\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command "
+              "\"iex ('Write-Output SABLE_'+'INNER')\"\r\n",
+              ["Write-Output SABLE_INNER"], "PowerShell"),
 }  # fmt: skip
 URL = "https://tls.example.invalid/sable?x=1"
 FETCH = {
@@ -63,6 +81,29 @@ def test_script_runs_with_its_arguments(run, name):
     mine = {e.parameters["operation"] for e in r.behavior
             if str(e.parameters.get("path", "")).lower().endswith("sable_script.txt")}  # fmt: skip
     assert {"create", "write", "delete"} <= mine, mine
+
+
+@pytest.mark.case("SCR-03", "L2")
+@pytest.mark.parametrize("name", HIDDEN)
+def test_what_a_script_unfolds_is_recorded(run, name):
+    source, expected, host = HIDDEN[name]
+    _, r, detail = run(name, source.encode())
+    assert "SABLE_INNER" in r.execution["stdout"], detail
+    shown = [s["text"] or "" for s in r.scripts if s["host"].startswith(host)]
+    for text in expected:
+        assert text not in source and any(text in s for s in shown), (text, shown)
+    assert r.coverage["scripts"]["complete"] is True, r.coverage["scripts"]
+    whole(r, detail)
+
+
+@pytest.mark.case("SCR-04", "L2")
+def test_program_loaded_from_memory_by_net_is_kept(run, store):
+    """Windows付属の、関数を呼ばないDLLを、中身のバイト列から読み込む。"""
+    source = f"[Reflection.Assembly]::Load([IO.File]::ReadAllBytes('{ASSEMBLY}')).FullName"
+    _, r, detail = run("a.ps1", source.encode())
+    assert "Accessibility" in r.execution["stdout"], detail
+    (program,) = [s for s in r.scripts if s["program"]]
+    assert program["host"] == "DotNet" and store.get_blob(program["sha256"])[:2] == b"MZ"
 
 
 @pytest.mark.case("TLS-01", "L2")

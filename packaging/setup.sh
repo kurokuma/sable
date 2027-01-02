@@ -15,7 +15,7 @@ docker run --rm --network none -u "$user" -v "$out:/o" sable-guest-build \
 case $lock in "$root"/packaging/*) ;; *) echo "ロックファイルは packaging/ のものだけ" >&2; exit 1;; esac
 docker build -q -f "$root/packaging/engines.Dockerfile" --target build --build-arg LOCK="$(basename "$lock")" \
   -t sable-engines-build "$root" > "$log" 2>&1 || { tail -n 20 "$log" >&2; exit 1; }
-rm -rf "$out/venv" "$out/rules"
+rm -rf "$out/venv" "$out/rules"; hash -r  # 消したvenvのpython3を、覚えたまま呼ばない
 python3 -m venv --without-pip "$out/venv"
 site=$("$out/venv/bin/python" -c "import sysconfig; print(sysconfig.get_path('purelib'))")
 docker run --rm --network none -u "$user" -v "$out:/o" sable-engines-build \

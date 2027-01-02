@@ -19,7 +19,7 @@ WORDS = {
            "summary": "要約", "facts": "要約の根拠",
            "overview": "解析の条件", "execution": "実行", "errors": "エラーと制約",
            "coverage": "観測範囲", "configs": "抽出設定", "matches": "ルール", "iocs": "IOC候補", "behavior": "挙動",
-           "network": "通信", "debug": "観測点", "requests": "DNS・HTTP・TLS",
+           "network": "通信", "scripts": "実行の直前のスクリプト", "debug": "観測点", "requests": "DNS・HTTP・TLS",
            "screens": "画面", "screens_note": "横に送ると実行順に見られる。時刻はゲストの申告値。",
            "sections": "PEセクション", "imports": "インポート", "artifacts": "派生物", "attack": "ATT&CK候補",
            "none": "なし", "more": "件を省略"},
@@ -31,7 +31,8 @@ WORDS = {
            "overview": "Conditions", "execution": "Execution",
            "errors": "Errors and limits", "coverage": "Coverage", "configs": "Extracted configuration",
            "matches": "Rules", "iocs": "IOC candidates", "behavior": "Behavior",
-           "network": "Network", "debug": "Debug points", "requests": "DNS, HTTP, TLS", "screens": "Screens",
+           "network": "Network", "scripts": "Scripts as they were about to run",
+           "debug": "Debug points", "requests": "DNS, HTTP, TLS", "screens": "Screens",
            "screens_note": "Scroll sideways to step through the run. Times are reported by the guest.",
            "sections": "PE sections",
            "imports": "Imports", "artifacts": "Artifacts", "attack": "ATT&CK candidates", "none": "None",
@@ -44,6 +45,8 @@ STYLE = (
     "padding:.3rem .5rem;vertical-align:top;overflow-wrap:anywhere}h2{margin-top:2rem;font-size:1.1rem}"
     ".film{display:flex;gap:1rem;overflow-x:auto;scroll-snap-type:x mandatory;border:1px solid #d5dae0;padding:.5rem}"
     ".film figure{flex:0 0 100%;margin:0;scroll-snap-align:start}.film img{max-width:100%;height:auto;display:block}"
+    "pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;border:1px solid #d5dae0;padding:.5rem;"
+    "margin:.3rem 0}"
     ".notice{border:1px solid #c08a00;padding:.5rem 1rem}"
 )
 MAX_ROWS, MAX_CELL = 500, 400
@@ -54,7 +57,13 @@ def clean(value: Any) -> str:
     text = value if isinstance(value, str) else "" if value is None else str(value)
     if len(text) > MAX_CELL:
         text = text[:MAX_CELL] + f"… (+{len(text) - MAX_CELL})"
-    shown = "".join(f"\\u{ord(c):04x}" if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co") else c for c in text)
+    return visible(text, "")
+
+
+def visible(text: str, keep: str = "\t\n") -> str:
+    """keep に挙げた制御文字だけは、そのまま残す。"""
+    shown = "".join(f"\\u{ord(c):04x}" if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co") and c not in keep else c
+                    for c in text.replace("\r\n", "\n" if keep else "\r\n"))  # fmt: skip
     return html.escape(shown, quote=True)
 
 
@@ -95,6 +104,15 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
             rows += [[f"{k}.{n}", x] for n, x in v.items()] if isinstance(v, dict) else [[k, v]]
         return rows
 
+    def script_texts() -> str:
+        out = ""
+        for s in r.scripts:
+            head = f"{s['order']}. {s['host']} PID {s['process_id']} {s['name']} {', '.join(s['rules'])}"
+            body = f"<pre>{visible(s['text'])}</pre>" if s["text"] is not None else f"<p>{s['size']} bytes</p>"
+            more = " …" if s["text_cut"] or not s["complete"] else ""
+            out += f"<h3>{clean(head)}</h3>{body}{more}<small>{clean(s['evidence_ref'])}</small>"
+        return f"<h2>{w['scripts']}</h2>{out}"
+
     told = brief(r, lang)
 
     def summary() -> str:
@@ -108,7 +126,8 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
     pe = r.static.get("pe", {})
     parts = [
         summary(),
-        table("overview", ["", ""], [*pairs(r.sample), ["job", r.job.job_id], ["state", r.job.state],
+        table("overview", ["", ""], [*pairs(r.sample), ["type", r.job.file_type], ["job", r.job.job_id],
+                                     ["state", r.job.state],
                                      ["reason", r.job.reason], *pairs(r.engine_versions)]),
         table("execution", ["", ""], pairs(r.execution or {})),
         film(),
@@ -137,6 +156,7 @@ def render(r: Report, lang: str = "ja", images: dict[str, bytes] | None = None) 
                    f"{h['method']} {h['uri']}", h.get("status"), f["evidence_ref"]]
                  for f in r.network for h in f["http"]]
               + [["tls", f["tls"]["server_name"], "", "", f["evidence_ref"]] for f in r.network if f["tls"]]),
+        *([script_texts()] if r.scripts else []),
         *([table("debug", ["order", "point", "address", "arguments", "data", "rules", "synthetic", "evidence"],
                  [[d["order"], d["point"], d["address"], ", ".join(d["arguments"]), d["data_text"] or d["data_hex"],
                    ", ".join(d["rules"]), d["synthetic"], d["evidence_ref"]] for d in r.debug])] if r.debug else []),

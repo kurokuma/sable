@@ -99,7 +99,7 @@ class Limits(Model):
     vcpus: int = Field(default=2, ge=1, le=4)
     scratch_mib: int = Field(default=2048, ge=16, le=8192)
     max_processes: int = Field(default=256, ge=8, le=1024)
-    max_log_bytes: int = Field(default=54 << 20, ge=1024, le=64 << 20)
+    max_log_bytes: int = Field(default=60 << 20, ge=1024, le=64 << 20)
     max_artifacts: int = Field(default=32, ge=0, le=256)
     max_artifact_bytes: int = Field(default=8 << 20, ge=0, le=64 << 20)
 
@@ -259,6 +259,7 @@ class ExecutionResult(Model):
     screen: bytes = b""
     files: bytes = b""
     memory: bytes = b""
+    scripts: bytes = b""
     clock_start: tuple[int, int] | None = None
     """ゲストの単調時計と実時刻 (ns)。"""
     clock_end: tuple[int, int] | None = None
@@ -281,6 +282,8 @@ class Job(Model):
     name: Text = ""
     source: Literal["fixture", "upload", "archive", "url"] = "fixture"
     sample_sha256: Sha256
+    file_type: Text = ""
+    """EXE、DLL、スクリプトなど。0.8.0より前の解析では空。"""
     profile: Profile
     points: list[Text] = []
     """diagnosticで観測する、登録済みの公開関数。"""
@@ -308,6 +311,8 @@ class Report(Model):
     """プロセスごとの、保存したメモリの範囲。内容は派生物にある。"""
     debug: list[dict[str, Any]] = []
     """観測点に着いた順の記録。"""
+    scripts: list[dict[str, Any]] = []
+    """スクリプトや.NETが、実行の直前に検査へ渡した内容。全文は派生物にある。"""
     artifacts: list[Artifact] = []
     configs: list[ConfigRecord] = []
     matches: list[RuleMatch] = []

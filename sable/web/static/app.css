@@ -166,3 +166,4 @@ dialog::backdrop { background: #0008; }
 #diff-body td:not(.w) { white-space: pre-line; min-width: 7rem; }
 #diff-body td.n { min-width: 0; }
 .row.end > select, .actions select { width: auto; background: var(--panel); }
+pre.script { white-space: pre-wrap; margin-top: .6rem; max-height: 28rem; }

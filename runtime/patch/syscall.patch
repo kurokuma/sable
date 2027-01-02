@@ -34,7 +34,15 @@
  #include "thread.hpp"
  #include "vm.hpp"
  
-@@ -293,6 +294,7 @@
+@@ -274,6 +275,7 @@
+ }  // namespace
+ 
+ void debug_image_mapped(const std::string& path, u64 base) {
++    observe_image(path, base);  // SABLE
+     static const char* breaks = std::getenv("POCKETNT_BREAK");
+     if (!breaks) return;
+     std::string name = path.substr(path.find_last_of("\\/") + 1);
+@@ -293,6 +295,7 @@
          if (at == base || at >= end) continue;
          g_sites[at] = {*gp<u8>(at), one};
          put(at, 0xCC);
@@ -42,7 +50,15 @@
      }
  }
  
-@@ -312,6 +314,7 @@
+@@ -303,6 +306,7 @@
+         greg(uc, REG_EFL) &= ~0x100ull;
+         return true;
+     }
++    if (observe_call(uc)) return true;  // SABLE
+     const u64 at = uc_pc(uc) - 1;
+     Site s;
+     {
+@@ -312,6 +316,7 @@
          s = it->second;
      }
      uc_pc(uc) = at;

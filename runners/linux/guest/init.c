@@ -36,7 +36,7 @@
 
 #include "tls.h"
 
-enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY, CUT, KINDS };
+enum { READY = 1, OUT, ERR, TRACE, EXITED, ERROR_, EVENTS, PCAP, CLOCK, SCREEN, FILES, MEMORY, CUT, SCRIPTS, KINDS };
 enum { RUN, PROBE, HANG, FLOOD };
 #define CHUNK (32 << 10)
 #define GUEST_UID 1000
@@ -52,7 +52,7 @@ static void off(void) {
 
 // 種類ごとの上限。一つの種類を溢れさせても、ほかの記録を押し出せない。合計はホスト側の上限（models.py）より小さくする。
 static const uint32_t ROOM[KINDS] = {[OUT] = 1 << 20, [ERR] = 1 << 20, [TRACE] = 4 << 20, [EVENTS] = 24 << 20, [PCAP] = 4 << 20,
-                                     [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 9 << 20};
+                                     [SCREEN] = 5 << 20, [FILES] = 5 << 20, [MEMORY] = 9 << 20, [SCRIPTS] = 6 << 20};
 static int unlimited;  // 上限を試す自己診断だけ
 
 static void send_frame(uint8_t kind, const void *data, uint32_t size) {
@@ -561,7 +561,7 @@ static void program(const char *name, int out, int err, unsigned processes, uint
     char library[80], path[64], places[256] = "POCKETNT_BREAK=";
     struct rlimit p = {processes, processes}, none = {0, 0};
     char *env[] = {"HOME=/tmp", "TMPDIR=/tmp", "PATH=/", "POCKETNT_NTTRACE=all", "POCKETNT_LOGTIME=1",
-                   "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory", "SABLE_STOP=/out/stop",
+                   "POCKETNT_LOG_LIMIT=4000000", "SABLE_OBSERVE=/out/events.jsonl", "SABLE_MEMORY=/out/memory", "SABLE_STOP=/out/stop", "SABLE_SCRIPTS=/out/scripts",
                    "POCKETNT_SCREEN=/out/screen.bmp", "POCKETNT_SCREEN_SIZE=1024x768", "POCKETNT_GPU=0", points ? places : NULL, NULL};
     snprintf(path, sizeof path, "C:\\sable\\%s", name);
     for (unsigned i = 0; i < POINT_COUNT; ++i) {
@@ -818,7 +818,7 @@ int main(void) {
     if (head.flags & 1) mock_service();
     if (head.flags & 2) simulated_service();
 
-    int out[2], err[2], trace = -1, events = -1, status = 0, code = 0, ended = 0;
+    int out[2], err[2], trace = -1, events = -1, scripts = -1, status = 0, code = 0, ended = 0;
     need(!pipe2(out, O_CLOEXEC | O_NONBLOCK) && !pipe2(err, O_CLOEXEC | O_NONBLOCK), "pipes");
     fcntl(out[1], F_SETFL, 0), fcntl(err[1], F_SETFL, 0);
     send_clock(0);
@@ -836,6 +836,7 @@ int main(void) {
         for (int i = 0; i < 2; ++i)
             for (ssize_t n; (n = read(p[i].fd, buffer, CHUNK)) > 0;) send_frame(i ? ERR : OUT, buffer, (uint32_t)n);
         forward_file("/vm/out/events.jsonl", &events, EVENTS, buffer, 64);
+        forward_file("/vm/out/scripts", &scripts, SCRIPTS, buffer, 64);
         forward_file("/vm/out/trace.log", &trace, TRACE, buffer, 64);
         forward_packets(packets);
         forward_screen(0);
@@ -853,6 +854,7 @@ int main(void) {
         for (ssize_t n; (n = read(i ? err[0] : out[0], buffer, CHUNK)) > 0;) send_frame(i ? ERR : OUT, buffer, (uint32_t)n);
     // 全プロセスを止めた後なので、ファイルはもう伸びない
     forward_file("/vm/out/events.jsonl", &events, EVENTS, buffer, -1);
+    forward_file("/vm/out/scripts", &scripts, SCRIPTS, buffer, -1);
     forward_packets(packets);
     forward_files(files_written);
     forward_screen(1);

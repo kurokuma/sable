@@ -52,25 +52,42 @@ function indexOf(r) {
     for (const e of events) flagged.set(e.event_id, [...(flagged.get(e.event_id) ?? []), m.rule]);
   }
   const processes = new Map();
+  const entry = (pid) => {
+    const p = processes.get(pid) ?? { pid, name: "", command: "", path: "", code: null, failed: [], parent: null, service: false, start: null, stop: null, last: 0, counts: {}, rules: new Set(), touches: new Set() };
+    processes.set(pid, p);
+    return p;
+  };
   for (const e of r.behavior) {
     const pid = e.subject?.process_id;
     if (pid === null || pid === undefined) continue;
-    const p = processes.get(pid) ?? { pid, name: "", command: "", parent: null, service: false, start: null, stop: null, last: 0, counts: {}, rules: new Set(), touches: new Set() };
-    processes.set(pid, p);
+    const p = entry(pid);
+    if (e.parameters.operation === "create" && e.category === "process") {
+      if (e.outcome !== "success") p.failed.push(e.parameters.command ?? e.parameters.path ?? "");
+      else if (e.parameters.child !== undefined && !e.parameters.background) { // 始まる前に止められた子も、起動した側の記録から載せる
+        const child = entry(e.parameters.child), path = e.parameters.path ?? "";
+        child.parent ??= pid;
+        child.name ||= path.split("\\").pop();
+        child.command ||= e.parameters.command ?? "";
+        child.path ||= path;
+      }
+    }
     if (e.subject.process_name) p.name = e.subject.process_name;
     if (e.subject.parent_ref !== null) p.parent = e.subject.parent_ref;
-    if (e.action === "process_start") Object.assign(p, { start: at(e.monotonic_ns), command: e.parameters.command ?? "", service: !!e.parameters.background });
+    if (e.action === "process_start") Object.assign(p, { start: at(e.monotonic_ns), command: e.parameters.command || p.command, path: e.parameters.path || p.path, service: !!e.parameters.background });
     if (e.monotonic_ns !== null) p.last = Math.max(p.last, at(e.monotonic_ns));
-    if (e.parameters.operation === "terminate" && e.parameters.self) p.stop = at(e.monotonic_ns);
+    if (e.parameters.operation === "terminate" && e.parameters.self) Object.assign(p, { stop: at(e.monotonic_ns), code: e.parameters.code ?? null });
     if (!QUIET.has(e.parameters.operation)) p.counts[e.category] = (p.counts[e.category] ?? 0) + 1;
     for (const rule of flagged.get(e.event_id) ?? []) p.rules.add(rule);
-    if (/_in_process$|_into_process$|^write_process$/.test(e.parameters.operation ?? "") && e.parameters.process !== undefined) p.touches.add(e.parameters.process);
+    const q = e.parameters, child = processes.get(q.process);
+    // 子を起動するときは、動き出す前の子へ必ず引数などを書く。実行できる領域の確保や、スレッドの操作などは含めない
+    const launch = child?.parent === pid && child.start === null && (q.operation === "write_process" || q.operation === "allocate_in_process" && !(q.protect & 0xf0));
+    if (/_in_process$|_into_process$|^write_process$/.test(q.operation ?? "") && q.process !== undefined && !launch) p.touches.add(q.process);
   }
   for (const f of r.network) {
     const p = processes.get(f.related_process_id);
     if (p) p.flows = (p.flows ?? 0) + 1;
   }
-  return { at, end, rules, flagged, processes };
+  return { at, end, rules, flagged, processes, closed: new Set(), services: false };
 }
 
 // ---- 時系列。横が時刻、縦が種類。濃さが件数。onpick(種類, 開始, 終了) は、押したマスか、なぞった範囲
@@ -136,42 +153,39 @@ function timeline(ix, events, { range, onpick }) {
     h("p", { className: "key" }, "マスを押すか、横になぞると、その時間の記録に絞ります。", h("span", {}, "少ない", [1, 2, 3, 4, 5].map((n) => h("i", { className: `heat${n}` })), `多い（最大${most}件）`)));
 }
 
-// ---- プロセスツリー。左が起動の親子、右が動いていた期間
-function processMap(ix, { onpick, onrule, selected }) {
+// ---- プロセスツリー。線が起動の親子を表し、一つずつにコマンドラインと動きを付ける
+function processTree(ix, { onpick, onrule, selected }) {
   const all = [...ix.processes.values()].filter((p) => p.start !== null || p.parent !== null);
-  if (!all.length) return empty("記録なし");
-  const closed = new Set(), box = h("div", { className: "processes", role: "tree", ariaLabel: "プロセスツリー" });
-  let services = false;
-  const known = new Map(all.map((p) => [p.pid, p]));
-  const childrenOf = (pid) => all.filter((p) => pid === null ? !known.has(p.parent) || p.parent === p.pid : p.parent === pid && p.pid !== pid).sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
-  const row = (p, depth, kids) => {
+  if (!all.length) return empty("プロセスの記録はありません");
+  const closed = ix.closed, box = h("div", { className: "lineage" }), known = new Set(all.map((p) => p.pid));
+  const shown = (list) => list.filter((p) => ix.services || !p.service).sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+  const childrenOf = (pid) => shown(all.filter((p) => p.parent === pid && p.pid !== pid));
+  const card = (p, kids) => {
     const from = p.start ?? 0, to = Math.max(from, p.stop ?? (p.service ? p.last : ix.end));
-    const fold = kids.length > 0 && h("button", { type: "button", className: "fold", ariaLabel: closed.has(p.pid) ? "開く" : "たたむ",
-      onclick: () => { if (!closed.delete(p.pid)) closed.add(p.pid); fill(); } }, closed.has(p.pid) ? "＋" : "−");
-    const bar = place(h("div", { className: "life" }), { left: percent(Math.min(from / ix.end, .995)), width: percent(Math.max((to - from) / ix.end, .005)) });
-    const line = h("div", { className: "process" + (p.service ? " service" : "") + (selected === p.pid ? " selected" : ""), role: "treeitem" },
-      place(h("div", { className: "who" }, fold || h("span", { className: "leaf" }), h("div", { className: "what" },
-        h("button", { type: "button", className: "link", title: p.command, onclick: () => onpick(p.pid) }, icon("process"), h("b", {}, p.name || "名前は不明"), h("small", {}, `PID ${p.pid}`)),
-        p.command && h("code", { title: p.command }, p.command),
-        h("div", { className: "does" }, LANES.filter((c) => c !== "process" && p.counts[c]).map((c) => h("button", { type: "button", title: `${CATEGORIES[c]}の記録を見る`, onclick: () => onpick(p.pid, c) }, icon(c), `${CATEGORIES[c]} ${p.counts[c]}`)),
-          [...p.touches].map((pid) => h("span", { className: "flag" }, icon("alert"), `PID ${pid}の中を操作`)),
-          [...p.rules].map((rule) => h("button", { type: "button", className: "flag", title: "根拠の記録を見る", onclick: () => onrule(rule, p.pid) }, icon("alert"), rule))))), { "--depth": depth }),
-      h("div", { className: "span" }, hint(bar, () => [seconds(to - from), p.name || `PID ${p.pid}`, `開始 ${seconds(from)}`, p.stop === null ? "終了の記録なし" : `終了 ${seconds(p.stop)}`])));
-    line.setAttribute("aria-level", depth + 1);
-    if (kids.length) line.setAttribute("aria-expanded", !closed.has(p.pid));
+    const bar = place(h("i", {}), { left: percent(Math.min(from / ix.end, .99)), width: percent(Math.max((to - from) / ix.end, .01)) });
+    const line = h("div", { className: "proc" + (p.service ? " service" : "") + (p.rules.size ? " hit" : "") + (selected === p.pid ? " selected" : "") },
+      kids.length > 0 && h("button", { type: "button", className: "fold", ariaLabel: `${p.name || p.pid}の子を${closed.has(p.pid) ? "開く" : "たたむ"}`, ariaExpanded: String(!closed.has(p.pid)),
+        onclick: () => { if (!closed.delete(p.pid)) closed.add(p.pid); fill(); } }, closed.has(p.pid) ? "＋" : "−"),
+      h("button", { type: "button", className: "open", ariaPressed: String(selected === p.pid), onclick: () => onpick(p.pid) },
+        h("span", { className: "title" }, icon("process"), h("b", {}, p.name || "名前は不明"), h("small", {}, `PID ${p.pid}`), h("small", {}, p.start === null ? "開始の記録なし" : `${seconds(from)}に開始`),
+          p.code !== null && h("small", {}, `終了コード ${p.code}`)),
+        p.command && h("code", {}, p.command),
+        hint(h("span", { className: "life" }, bar), () => [seconds(to - from), `開始 ${p.start === null ? "不明" : seconds(from)}`, p.stop === null ? "終了の記録なし" : `終了 ${seconds(p.stop)}`])),
+      (p.rules.size > 0 || p.touches.size > 0 || LANES.some((c) => c !== "process" && p.counts[c])) && h("div", { className: "does" },
+        [...p.rules].map((rule) => h("button", { type: "button", className: "flag", title: "根拠の記録を見る", onclick: () => onrule(rule, p.pid) }, icon("alert"), rule)),
+        [...p.touches].map((pid) => h("span", { className: "flag" }, icon("alert"), `PID ${pid}の中を操作`)),
+        LANES.filter((c) => c !== "process" && p.counts[c]).map((c) => h("span", {}, icon(c), `${CATEGORIES[c]} ${p.counts[c]}`))));
     return line;
   };
-  const walk = (list, depth, seen) => list.flatMap((p) => {
-    if (seen.has(p.pid)) return [];
-    const now = new Set(seen).add(p.pid), kids = childrenOf(p.pid).filter((k) => services || !k.service);
-    return [row(p, depth, kids), ...(closed.has(p.pid) ? [] : walk(kids, depth + 1, now))];
-  });
+  const branch = (list, seen) => h("ul", {}, list.filter((p) => !seen.has(p.pid)).map((p) => {
+    const kids = childrenOf(p.pid);
+    return h("li", {}, card(p, kids), kids.length > 0 && !closed.has(p.pid) && branch(kids, new Set(seen).add(p.pid)));
+  }));
   const fill = () => {
+    tip.hidden = true;
     const hidden = all.filter((p) => p.service).length;
-    box.replaceChildren(h("div", { className: "process scale", ariaHidden: "true" }, h("div", { className: "who" }), h("div", { className: "span axis" },
-      [0, .5, 1].map((t) => place(h("span", {}, seconds(t * ix.end)), { left: percent(t) })))),
-    ...walk(childrenOf(null).filter((p) => services || !p.service), 0, new Set()),
-    ...(hidden ? [h("button", { type: "button", className: "quiet", onclick: () => { services = !services; fill(); } }, services ? "Windowsのサービスを隠す" : `Windowsのサービスも表示（${hidden}件）`)] : []));
+    box.replaceChildren(branch(shown(all.filter((p) => !known.has(p.parent) || p.parent === p.pid)), new Set()),
+      ...(hidden ? [h("button", { type: "button", className: "quiet", onclick: () => { ix.services = !ix.services; fill(); } }, ix.services ? "Windowsのサービスを隠す" : `Windowsのサービスも表示（${hidden}件）`)] : []));
   };
   fill();
   return box;

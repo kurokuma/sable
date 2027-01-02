@@ -20,6 +20,7 @@ TASKS = {
     "behavior": "sable.processing.behavior",
     "screen": "sable.processing.screen",
     "files": "sable.processing.files",
+    "scripts": "sable.processing.scripts",
     "memory": "sable.processing.memory",
     "suricata": "sable.processing.suricata_scan",
     "capa": "sable.processing.capa_scan",

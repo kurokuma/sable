@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -58,6 +59,7 @@ class Result:
         self.network: list[dict[str, Any]] = []
         self.memory: list[dict[str, Any]] = []
         self.debug: list[dict[str, Any]] = []
+        self.scripts: list[dict[str, Any]] = []
 
     def problem(self, component: str, o: Outcome) -> None:
         kind: Any = o.status if o.status in ("unsupported", "timeout", "limit") else "error"
@@ -620,6 +622,113 @@ def dropped(job_id: str, parent: str, x: ExecutionResult, limit: int, r: Result)
     if r.coverage["files"]["omitted"]:
         r.errors.append(Problem(component="files", kind="limit", message="保存するファイル数の上限"))
     r.iocs = merge_iocs(r.iocs)
+
+
+WINDOWS_OWN = re.compile(r"c:\\windows\\(system32|syswow64|microsoft\.net|assembly)\\", re.I)
+MAX_SHOWN, MAX_SHOWN_ALL, MAX_SCRIPTS, MAX_PROGRAMS = 64 << 10, 2 << 20, 200, 8
+
+
+def scripts(job_id: str, parent: str, x: ExecutionResult, r: Result) -> None:
+    """実行の直前に検査へ渡された内容。難読化を解いた後のスクリプトや、メモリから読み込む.NETのプログラムが含まれる。"""
+    scope = "PowerShell、JScript、VBScript、.NETなどが、実行の直前にWindowsの検査へ渡した内容。同じ内容は一度だけ"
+    r.coverage["scripts"] = {"count": 0, "complete": x.clock_end is not None and "scripts" not in x.cut, "scope": scope}
+    if not x.scripts:
+        return
+    o = analyze("scripts", x.scripts)
+    if o.status != "ok":
+        r.coverage["scripts"]["complete"] = False
+        r.problem("scripts", o)
+        return
+    record = sha256(x.scripts)
+    r.blobs.append(x.scripts)
+    r.artifacts.append(Artifact(job_id=job_id, sha256=record, size=len(x.scripts), kind="scripts", name="scripts",
+                                method="amsi", basis=Basis.observed))  # fmt: skip
+    written = {str(e.parameters.get(k, "")).removeprefix("\\??\\").lower()
+               for e in r.events for k in ("path", "target")
+               if e.category == "file" and e.outcome == "success"
+               and e.parameters.get("operation") in
+               ("create", "overwrite", "supersede", "write", "rename")}  # fmt: skip
+    names = {e.subject.process_id: e.subject.process_name for e in r.events if e.action == "process_start"}
+    others = set(r.coverage.get("observation", {}).get("background", {}).get("processes", []))
+    room, programs, bundled = MAX_SHOWN_ALL, 0, 0
+    joined, spans = bytearray(), []
+    for f in o.result["items"]:
+        if f["pid"] in others:
+            continue
+        body = base64.b64decode(f["data"])
+        # Windows付属のモジュールと、PowerShellが命令のたびに自分で調べる変数。検体のものではない
+        if (WINDOWS_OWN.match(f["name"]) and f["name"].lower() not in written) or body == b"$global:?":
+            bundled += 1
+            continue
+        if len(r.scripts) == MAX_SCRIPTS:
+            r.coverage["scripts"]["omitted"] = r.coverage["scripts"].get("omitted", 0) + 1
+            continue
+        ref = f"blob:{record}@{f['at'][0]}+{f['at'][1]}"
+        text = body.decode("utf-8") if f["text"] else None
+        shown = None if text is None else text[: min(MAX_SHOWN, room)]
+        room -= len(shown or "")
+        event = Event(job_id=job_id, seq=0, monotonic_ns=f["ns"], timestamp_utc=guest_time(x, f["ns"]),
+                      origin=Origin.runner, category="process", action="script_content", outcome="success",
+                      subject=Subject(process_id=f["pid"], thread_id=f["tid"], process_name=names.get(f["pid"])),
+                      parameters={"operation": "evaluate", "host": f["host"][:500], "name": f["name"][:500],
+                                  "size": f["size"], "text": (text or "")[:500]},
+                      evidence_refs=[ref], observed_or_inferred=Basis.observed, backend="sable-runtime",
+                      coverage="full" if f["complete"] else "partial")  # fmt: skip
+        r.events.append(event)
+        r.scripts.append({
+            "order": len(r.scripts) + 1, "monotonic_ns": f["ns"], "process_id": f["pid"], "host": f["host"],
+            "name": f["name"], "kind": f["kind"], "size": f["size"], "complete": f["complete"], "sha256": f["sha256"],
+            "text": shown, "text_cut": text is not None and shown != text, "program": body[:2] == b"MZ", "rules": [],
+            "evidence_ref": ref, "event_id": event.event_id,
+        })  # fmt: skip
+        r.blobs.append(body)
+        new = f["sha256"] not in {a.sha256 for a in r.artifacts}
+        r.artifacts.append(Artifact(job_id=job_id, sha256=f["sha256"], size=len(body), kind="script",
+                                    name=f["name"] or f"script-{len(r.scripts):03}", method="amsi",
+                                    parent_sha256=parent,
+                                    basis=Basis.observed, evidence_refs=[f"event:{event.event_id}"]))  # fmt: skip
+        if text is not None:
+            spans.append((len(joined), r.scripts[-1]))
+            joined += body + debug.GAP
+            r.iocs += iocs_from_text(text, "string", ref)
+        elif body[:2] == b"MZ" and new and programs < MAX_PROGRAMS:
+            programs += 1
+            static_analysis(job_id, body, r, 1, parent)
+    if joined:
+        script_rules(bytes(joined), spans, r)
+    cover = r.coverage["scripts"]
+    cover |= {"count": len(r.scripts), "windows_own": bundled, "changed_processes": o.result["changed"]}
+    problems = [o.result["problem"]] if o.result["problem"] else []
+    if o.result["limited"] or cover.get("omitted") or any(not s["complete"] for s in r.scripts):
+        problems.append("スクリプトの内容の、保存の上限に達した")
+    if o.result["changed"]:
+        problems.append("検体が検査の入口を書き換えたため、それより後の内容は残っていない可能性がある")
+    for message in problems:
+        cover["complete"] = False
+        r.errors.append(Problem(component="scripts", kind="limit", message=message))
+    r.events.sort(key=lambda e: e.monotonic_ns or 0)
+    r.iocs = merge_iocs(r.iocs)
+
+
+def script_rules(joined: bytes, spans: list[tuple[int, dict[str, Any]]], r: Result) -> None:
+    """まとめて一度だけ調べ、当たった位置から元の内容へ戻す。"""
+    scan = analyze("yara", joined)
+    if scan.status != "ok":
+        r.problem("yara:scripts", scan)
+        return
+    starts = [s for s, _ in spans]
+    for m in scan.result["matches"]:
+        rows = []
+        for s in m["strings"]:
+            row = spans[bisect_right(starts, s["offset"]) - 1][1]
+            if row not in rows:
+                rows.append(row)
+        for row in rows:
+            row["rules"].append(m["rule"])
+        if rows:
+            r.matches.append(RuleMatch(engine="yara", rule=m["rule"], synthetic=m["fixture"],
+                                       description="スクリプト: " + ("CAPE: " if m["cape"] else "") + m["description"],
+                                       evidence_refs=[row["evidence_ref"] for row in rows]))  # fmt: skip
 
 
 PEERS = {
