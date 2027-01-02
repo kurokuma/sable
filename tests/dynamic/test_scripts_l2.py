@@ -132,3 +132,49 @@ def test_time_and_library_function_can_be_chosen(run, allow):
     assert job.state is JobState.timed_out, detail
     job, r, detail = run("a.dll", allow.resolve("F27", "x64").read(), entry="sable_f27_entry", seconds=30)
     assert job.state is JobState.complete and r.execution["library"]["export"] == "sable_f27_entry", detail
+
+
+PORTS = """
+function Ask($where, $port, $text) {
+  $c = New-Object Net.Sockets.TcpClient
+  try { $c.Connect($where, $port) } catch { return 'REFUSED' }
+  $s = $c.GetStream(); $s.ReadTimeout = 5000
+  $b = [Text.Encoding]::ASCII.GetBytes($text); $s.Write($b, 0, $b.Length)
+  $got = ''
+  if ($text.StartsWith('GET ')) { $got = (New-Object IO.StreamReader($s)).ReadToEnd() }
+  $c.Close()
+  if ($got.Contains('SABLE simulated response')) { 'PAGE' } else { 'SENT' }
+}
+$web = "GET /odd HTTP/1.1`r`nHost: ports.example.invalid`r`n`r`n"
+Write-Output ('raw ' + (Ask 'ports.example.invalid' 50123 'SABLE_RAW'))
+Write-Output ('first ' + (Ask '203.0.113.9' 1 'SABLE_FIRST'))
+Write-Output ('last ' + (Ask '203.0.113.9' 65535 $web))
+Write-Output ('self ' + (Ask '127.0.0.1' 50999 'SABLE_SELF'))
+$mine = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Any, 8443); $mine.Start()
+Write-Output ('taken ' + (Ask '203.0.113.9' 8443 $web) + ' ' + $mine.Pending())
+$own = New-Object Net.Sockets.TcpClient; $own.Connect('127.0.0.1', 8443); Start-Sleep -Milliseconds 300
+Write-Output ('own ' + $mine.Pending())
+$held = foreach ($n in 1..300) { $c = New-Object Net.Sockets.TcpClient; $c.Connect('203.0.113.9', 20000 + $n); $c }
+Write-Output ('held ' + $held.Count + ' ' + (Ask '203.0.113.9' 30000 $web))
+"""
+
+
+@pytest.mark.case("UNP-06", "L2")
+def test_simulated_peer_answers_on_every_port(run):
+    """VMの外を指す接続はどのポートでも受け、検体が自分で待ち受けるポートは奪わない。"""
+    _, r, detail = run("a.ps1", PORTS.replace("\n", "\r\n").encode(), seconds=60)
+    shown = r.execution["stdout"].replace("\r\n", "\n")
+    assert shown == "raw SENT\nfirst SENT\nlast PAGE\nself REFUSED\ntaken PAGE False\nown True\nheld 300 PAGE\n", detail
+    flows = {(f["destination"], f["destination_port"]): f for f in r.network if f["protocol"] == "tcp"}
+    (raw,) = [f for (_, port), f in flows.items() if port == 50123]
+    assert raw["destination"].startswith("198.18.") and raw["sent_text"] == "SABLE_RAW", raw
+    assert ("203.0.113.9", 1) in flows and flows["203.0.113.9", 65535]["http"][0]["uri"] == "/odd", flows.keys()
+    assert r.coverage["record_check"]["status"] == "consistent", r.coverage["record_check"]
+
+
+@pytest.mark.case("UNP-06", "L2")
+def test_https_is_read_on_an_unusual_port(run):
+    _, r, detail = run("a.bat", b"@curl.exe -s -d sable-body https://tls.example.invalid:50443/odd\r\n")
+    assert "SABLE simulated response" in r.execution["stdout"], detail
+    (web,) = [f for f in r.network if f["tls"] and f["destination_port"] == 50443]
+    assert [(h["method"], h["uri"]) for h in web["http"]] == [("POST", "/odd")], detail

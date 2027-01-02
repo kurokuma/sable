@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/if_packet.h>
@@ -15,6 +16,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,10 +185,7 @@ static void mock_service(void) {
 static int64_t now_ms(void);
 
 // ---- 模擬の通信相手。VMにNICはなく、すべての宛先をこのloopbackで受ける。受信内容は解釈せず、固定文だけを返す。----
-enum { NAMES = 256, CONNECTIONS = 64 };
-static const uint16_t PORTS[] = {21, 25, 80, 443, 587, 1337, 4443, 4444, 5555, 6606, 6666, 7707, 7777, 8000, 8080, 8081, 8443, 8808, 8888, 9999};
-enum { PORT_COUNT = sizeof PORTS / sizeof *PORTS };
-
+enum { NAMES = 256, CONNECTIONS = 256 };
 static void attribute(struct nlmsghdr *n, unsigned short type, const void *data, unsigned short size) {
     struct rtattr *a = (struct rtattr *)((char *)n + NLMSG_ALIGN(n->nlmsg_len));
     a->rta_type = type, a->rta_len = (unsigned short)RTA_LENGTH(size);
@@ -313,7 +312,7 @@ static void answer_page(int fd, int head_only) {
 }
 
 // 先頭がHTTPの要求に見えるときだけ、本文を受け取り終えるか二秒たったところで固定のページを返す。TLSの挨拶なら、答える子に任せる。ほかは受け取るだけで、答えない。
-static void serve(const int *listening, int names) {
+static void serve(int listening, int names) {
     static struct {
         int fd;
         int64_t until;
@@ -323,24 +322,23 @@ static void serve(const int *listening, int names) {
         char head[4096];
         uint8_t done, chunked;
     } c[CONNECTIONS];
-    struct pollfd p[PORT_COUNT + 1 + CONNECTIONS];
+    struct pollfd p[2 + CONNECTIONS];
     struct rlimit children = {96, 96};
     setrlimit(RLIMIT_NPROC, &children), signal(SIGCHLD, SIG_IGN);
     for (;;) {
         int64_t now = now_ms();
-        for (int i = 0; i < PORT_COUNT; ++i) p[i] = (struct pollfd){listening[i], POLLIN, 0};
-        p[PORT_COUNT] = (struct pollfd){names, POLLIN, 0};
+        p[0] = (struct pollfd){listening, POLLIN, 0}, p[1] = (struct pollfd){names, POLLIN, 0};
         for (int i = 0; i < CONNECTIONS; ++i) {
             if (c[i].fd && now > c[i].until) close(c[i].fd), c[i].fd = 0;
             if (c[i].fd && c[i].answer && !c[i].done && (now > c[i].answer || (!c[i].body && !c[i].chunked)))
                 c[i].done = 1, c[i].until = now + 3000, answer_page(c[i].fd, c[i].head[0] == 'H');
-            p[PORT_COUNT + 1 + i] = (struct pollfd){c[i].fd ? c[i].fd : -1, POLLIN, 0};
+            p[2 + i] = (struct pollfd){c[i].fd ? c[i].fd : -1, POLLIN, 0};
         }
-        if (poll(p, PORT_COUNT + 1 + CONNECTIONS, 200) <= 0) continue;
-        if (p[PORT_COUNT].revents) answer_names(names);
+        if (poll(p, 2 + CONNECTIONS, 200) <= 0) continue;
+        if (p[1].revents) answer_names(names);
         for (int i = 0; i < CONNECTIONS; ++i) {
             uint8_t data[4096];
-            if (!p[PORT_COUNT + 1 + i].revents) continue;
+            if (!p[2 + i].revents) continue;
             if (!c[i].got && recv(c[i].fd, data, 3, MSG_PEEK) == 3 && data[0] == 22 && data[1] == 3) {
                 if (!fork()) fcntl(c[i].fd, F_SETFL, 0), tls_answer(c[i].fd);
                 close(c[i].fd), c[i].fd = 0;
@@ -371,29 +369,86 @@ static void serve(const int *listening, int names) {
                 if (strcasestr(c[i].head, "\nexpect: 100-continue")) send(c[i].fd, "HTTP/1.1 100 Continue\r\n\r\n", 25, MSG_NOSIGNAL);
             }
         }
-        for (int i = 0; i < PORT_COUNT; ++i) {
-            if (!p[i].revents) continue;
-            int fd = accept4(listening[i], NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK), k = 0;
-            while (k < CONNECTIONS && c[k].fd) ++k;
-            if (fd >= 0 && k == CONNECTIONS) close(fd), fd = -1;
-            if (fd < 0) continue;
+        for (int fd; p[0].revents && (fd = accept4(listening, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK)) >= 0;) {
+            int k = 0;  // 空きがなければ、最も早く期限の来るものを閉じて譲る。多数のポートを調べる検体でも、後の接続を受けられる
+            for (int i = 0; i < CONNECTIONS && c[k].fd; ++i)
+                if (!c[i].fd || c[i].until < c[k].until) k = i;
+            if (c[k].fd) close(c[k].fd);
             memset(&c[k], 0, sizeof c[k]);
             c[k].fd = fd, c[k].until = now + 30000;
         }
     }
 }
 
+static int ask_bpf(int command, union bpf_attr *a, const char *what) {
+    int fd = (int)syscall(SYS_bpf, command, a, sizeof *a);
+    need(fd >= 0, what);
+    return fd;
+}
+
+// VMの外を指すTCPの接続を、ポートによらず一つの受け口に渡す。宛先は書き換えないので、記録には元の番地とポートが残る。
+// VM自身の番地（127.0.0.0/8と192.0.2.2）は検体が待ち受けるために残す。127.0.0.2だけは復号した内容の受け口にする。
+static void receive_every_port(int listening) {
+    uint32_t key = 0;
+    uint64_t value = (uint64_t)listening;
+    int map = ask_bpf(BPF_MAP_CREATE, &(union bpf_attr){.map_type = BPF_MAP_TYPE_SOCKMAP, .key_size = 4, .value_size = 8, .max_entries = 1},
+                      "simulated ports map");
+    ask_bpf(BPF_MAP_UPDATE_ELEM, &(union bpf_attr){.map_fd = (uint32_t)map, .key = (uintptr_t)&key, .value = (uintptr_t)&value},
+            "simulated ports listener");
+#define FIELD(name) {BPF_LDX | BPF_MEM | BPF_W, 2, 6, offsetof(struct bpf_sk_lookup, name), 0}
+#define TO(here, there) ((there) - (here) - 1)
+    struct bpf_insn code[] = {
+        /* 0*/ {BPF_ALU64 | BPF_MOV | BPF_X, 6, 1, 0, 0},
+        /* 1*/ FIELD(family),
+        /* 2*/ {BPF_JMP | BPF_JNE | BPF_K, 2, 0, TO(2, 24), AF_INET},
+        /* 3*/ FIELD(protocol),
+        /* 4*/ {BPF_JMP | BPF_JNE | BPF_K, 2, 0, TO(4, 24), IPPROTO_TCP},
+        /* 5*/ FIELD(local_ip4),
+        /* 6*/ {BPF_JMP32 | BPF_JEQ | BPF_K, 2, 0, TO(6, 24), (int32_t)inet_addr("192.0.2.2")},
+        /* 7*/ {BPF_JMP32 | BPF_JEQ | BPF_K, 2, 0, TO(7, 10), (int32_t)inet_addr("127.0.0.2")},
+        /* 8*/ {BPF_ALU64 | BPF_AND | BPF_K, 2, 0, 0, 0xFF},  // 番地の先頭の一組
+        /* 9*/ {BPF_JMP | BPF_JEQ | BPF_K, 2, 0, TO(9, 24), 127},
+        /*10*/ {BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0},
+        /*11*/ {BPF_LD | BPF_IMM | BPF_DW, 1, BPF_PSEUDO_MAP_FD, 0, map},
+        /*12*/ {0, 0, 0, 0, 0},
+        /*13*/ {BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0},
+        /*14*/ {BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4},
+        /*15*/ {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem},
+        /*16*/ {BPF_JMP | BPF_JEQ | BPF_K, 0, 0, TO(16, 24), 0},
+        /*17*/ {BPF_ALU64 | BPF_MOV | BPF_X, 7, 0, 0, 0},
+        /*18*/ {BPF_ALU64 | BPF_MOV | BPF_X, 1, 6, 0, 0},
+        /*19*/ {BPF_ALU64 | BPF_MOV | BPF_X, 2, 7, 0, 0},
+        /*20*/ {BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0},
+        /*21*/ {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_sk_assign},
+        /*22*/ {BPF_ALU64 | BPF_MOV | BPF_X, 1, 7, 0, 0},
+        /*23*/ {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_sk_release},
+        /*24*/ {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, SK_PASS},
+        /*25*/ {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+#undef FIELD
+#undef TO
+    int program = ask_bpf(BPF_PROG_LOAD, &(union bpf_attr){.prog_type = BPF_PROG_TYPE_SK_LOOKUP, .expected_attach_type = BPF_SK_LOOKUP,
+                                                          .insns = (uintptr_t)code, .insn_cnt = sizeof code / sizeof *code,
+                                                          .license = (uintptr_t)"GPL"}, "simulated ports program");
+    int here = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+    need(here >= 0, "simulated ports namespace");
+    // 閉じると受け渡しも止まるので、この印は電源を切るまで持ち続ける（close-on-execなので検体へは渡らない）
+    ask_bpf(BPF_LINK_CREATE, &(union bpf_attr){.link_create = {.prog_fd = (uint32_t)program, .target_fd = (uint32_t)here,
+                                                              .attach_type = BPF_SK_LOOKUP}}, "simulated ports");
+    close(here), close(program), close(map);
+}
+
 static void simulated_service(void) {
-    int listening[PORT_COUNT], on = 1;
+    int listening, on = 1;
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53)};
     int names = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     need(names >= 0 && !setsockopt(names, IPPROTO_IP, IP_PKTINFO, &on, sizeof on) && !bind(names, (struct sockaddr *)&a, sizeof a),
          "simulated names");
-    for (int i = 0; i < PORT_COUNT; ++i) {
-        a.sin_port = htons(PORTS[i]);
-        listening[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        need(listening[i] >= 0 && !bind(listening[i], (struct sockaddr *)&a, sizeof a) && !listen(listening[i], 16), "simulated service");
-    }
+    // 受け口そのものは検体が使わない番地に置き、検体が待ち受けるポートとぶつからないようにする
+    a.sin_port = htons(1), a.sin_addr.s_addr = inet_addr("127.0.0.3");
+    listening = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    need(listening >= 0 && !bind(listening, (struct sockaddr *)&a, sizeof a) && !listen(listening, CONNECTIONS), "simulated service");
+    receive_every_port(listening);
     // 実行部品は、ここにある証明書をWindowsの信頼するルートとして見せる
     need((!mkdir("/vm/etc/ssl", 0755) || errno == EEXIST) && (!mkdir("/vm/etc/ssl/certs", 0755) || errno == EEXIST), "simulated authority");
     need(!tls_prepare("/vm/etc/ssl/certs/ca-certificates.crt"), "simulated authority");
@@ -404,8 +459,7 @@ static void simulated_service(void) {
              "simulated user");
         serve(listening, names);
     }
-    close(names);
-    for (int i = 0; i < PORT_COUNT; ++i) close(listening[i]);
+    close(names), close(listening);
 }
 
 static int64_t now_ms(void) {

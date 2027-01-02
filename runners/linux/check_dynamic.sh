@@ -34,7 +34,7 @@ P
   ./dev.sh network sh -c 'SABLE_RESULTS=/tmp/r.json python -m pytest -q -p no:cacheprovider tests/replay/test_p3_network.py >&2; code=$?; cat /tmp/r.json; exit $code' \
   > results/network.json 2> results/network.log) & network=$!
 echo "== L2/L5"
-SABLE_L2=1 SABLE_RESULTS=results/dynamic.json timeout 400 python3 -m pytest -p no:cacheprovider -n 6 \
+SABLE_L2=1 SABLE_RESULTS=results/dynamic.json timeout 600 python3 -m pytest -p no:cacheprovider -n 6 \
   --basetemp "$diag/t" tests/dynamic > results/dynamic.log 2>&1 || { code=1; cp results/dynamic.log "results/dynamic-failed-$(date +%s).log"; }
 grep -v Deprecat results/dynamic.log | tail -n 60
 echo "== 通信の後処理（検体なし、ネットワークなしのコンテナ）"

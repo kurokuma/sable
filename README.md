@@ -1,8 +1,86 @@
 # SABLE
 
-CAPE v2の考え方を取り入れた、軽量なWindows PE解析基盤です。Windows仮想マシンの代わりに、使い捨てmicroVMの中で [PocketNT](https://github.com/everettjf/PocketNT) を動かす設計です。VM内の実行部品 `sable-runtime` は、PocketNT 0.6.1に観測機能を加えた派生物（GPL-3.0）です。PocketNTの公認製品ではありません。
+Windowsのプログラムとスクリプトを、Linuxの使い捨てVMで動かして調べる、軽量なサンドボックスです。
 
-利用者が投入したファイルは、既定では静的解析だけを行います。x64版とx86版のEXEとDLL、スクリプト（bat、js、vbs、ps1など）をVMで実行するには、機器の承認と投入ごとの指定が要ります。本物のマルウェアで試したことはありません。隔離の設計と残っている危険は [docs/isolation.md](docs/isolation.md)、進み具合と未検証の項目は [docs/status.md](docs/status.md) にあります。
+[CAPE v2](https://github.com/kevoreilly/CAPEv2) の考え方を取り入れ、常設のWindows仮想マシンの代わりに、解析のたびに作って捨てるmicroVMの中で [PocketNT](https://github.com/everettjf/PocketNT) を動かします。解析用のWindowsを仮想マシンとして用意し、スナップショットを管理する必要はありません。
+
+![プロセスツリー](docs/images/processes.png)
+
+画像は、`reg.exe`、`curl.exe` などを順に起動するだけの無害なバッチファイルを、実機のVMで解析した結果です。
+
+> [!WARNING]
+> 本物のマルウェアで試したことはありません。確かめたのは無害な検体だけです。投入したファイルは、既定では静的解析だけを行います。VMで実行する前に、[隔離の設計と残っている危険](docs/isolation.md)を読んでください。
+
+## できること
+
+| 分野 | 内容 |
+|---|---|
+| 検体 | x64版とx86版のEXEとDLL、スクリプト（bat、cmd、js、jse、vbs、vbe、wsf、ps1）。ファイル、暗号化ZIP、URLから投入 |
+| 静的解析 | PEの構造、文字列、YARA、capa、FLOSS |
+| 挙動 | プロセスの親子とコマンドライン、ファイル、レジストリ、メモリの操作、画面のコマ送り |
+| スクリプト | PowerShell、JScript、VBScriptが、難読化を解いて実行する直前の内容 |
+| 通信 | 外へ出さずに、VM内の模擬サーバーがTCPの全ポートで応答。HTTPSは復号して記録し、PCAPも保存 |
+| マルウェアの設定 | CAPEのYARAルールとCAPE-parsersで、ファミリーの候補と接続先などを抽出。展開後のメモリと、書き出されたファイルも対象 |
+| 整理 | 検索、絞り込み、比較、類似度、ATT&CKの候補、IOCの候補、根拠つきの要約 |
+| 出力と連携 | HTML、JSON、CAPE互換のJSON、STIX、MISP。OpenCTIとMISPへの送信、読み取り専用のMCP |
+
+良性か悪性かの判定はしません。当たったルールと、その根拠の記録を示します。
+
+## 画面
+
+### 検体の投入
+
+ファイルを選ぶと種類を表示します。「使い捨てのVMで実行する」を選ばなければ、静的解析だけを行います。
+
+![検体の投入と解析の一覧](docs/images/submit.png)
+
+### 概要
+
+操作の件数と、いつ何をしたかを示します。マスを押すと、その時間の記録に絞ります。
+
+![解析結果の概要](docs/images/overview.png)
+
+### プロセス
+
+起動の親子を線でつなぎ、コマンドライン、動いていた期間、終了コード、当たったルールを並べます（先頭の画像）。プロセスを押すと、そのプロセスのファイル、レジストリ、通信、スクリプトを表示します。
+
+### 通信
+
+どのプロセスがどこと通信したかを図で示します。相手はすべてVM内の模擬サーバーです。
+
+![通信の相関図](docs/images/network.png)
+
+### スクリプト
+
+実行の直前に渡された内容を示します。下の例では、`'Write-Output SABLE_'+'DEMO'` が `Write-Output SABLE_DEMO` に組み立てられたことが分かります。
+
+![スクリプトの展開後の内容](docs/images/scripts.png)
+
+ほかに、挙動の一覧、画面のコマ送り、保存したファイル、メモリ、静的解析、設定とIOCのタブがあります。
+
+## 仕組み
+
+```mermaid
+flowchart LR
+  U[利用者] -->|画面 / CLI| C[コントローラー]
+  C --> S[静的解析ワーカー<br>Landlock + seccomp]
+  C -->|読み取り専用ディスク| V
+  subgraph J[bubblewrapの囲い]
+    subgraph V[使い捨てmicroVM / NICなし]
+      R[sable-runtime<br>PocketNTの派生] <--> N[模擬サーバー<br>DNS / HTTP / TLS / TCP]
+    end
+  end
+  V -->|一方向の記録| S
+  S --> P[レポート]
+```
+
+1. 検体を読み取り専用のディスクに入れ、新しいVMを起動します。
+2. VMの中で検体を動かし、システムコール、通信、画面、書き出されたファイル、展開後のメモリを記録します。
+3. 記録は一方向の仮想シリアルでだけ外へ渡します。
+4. VMと差分ディスクを捨てます。捨てたことを確かめられなければ、以後の実行を止めます。
+5. 記録を隔離したワーカーで解析し、レポートにまとめます。
+
+VMにはネットワークカードがなく、検体の通信はインターネットにも手元のネットワークにも届きません。隔離を確かめられないときは、別の方法で代用せず実行を拒否します。詳しくは [docs/isolation.md](docs/isolation.md) と [docs/linux-runner.md](docs/linux-runner.md) にあります。
 
 ## 対応環境
 
@@ -12,13 +90,182 @@ CAPE v2の考え方を取り入れた、軽量なWindows PE解析基盤です。
 | macOS ARM64、Linux ARM64 | 未対応。ランナーがない |
 | WSL2、コンテナの中 | 対象外。導入を拒否する |
 
-実行できる検体はx64版とx86版のPEと、スクリプトだけです。実際のマルウェアでの検証はしていません。
-
 ## 導入（Linux x86_64）
 
-配布用アーカイブからの導入、更新、巻き戻し、削除は [docs/install.md](docs/install.md) にあります。
+Python 3.12と、VMで実行する場合は約14GBの空きが必要です。管理者権限を使うのは、最初の準備だけです。
 
-要約と任意のLLMは [docs/summary.md](docs/summary.md)、OpenCTI、MISP、MCPとの連携は [docs/integrations.md](docs/integrations.md) を見てください。
+### 1. 必要なものを入れる
+
+```bash
+sudo apt install git qemu-system-x86 bubblewrap squashfs-tools docker.io python3-venv
+sudo usermod -aG kvm,docker "$USER"   # 実行後にログインし直す
+```
+
+`docker` グループに入った利用者は、管理者と同じことができます。Ubuntu 23.10以降では、AppArmorの制限でVMでの実行が無効になることがあります（理由は `sable health` が表示します）。
+
+### 2. 配布用アーカイブを作る
+
+ビルド済みの配布物はまだ公開していないので、手元で作ります。
+
+```bash
+git clone https://github.com/kurokuma/sable
+cd sable
+python3 fixtures/build.py
+python3 packaging/build.py dist
+```
+
+### 3. 導入する
+
+```bash
+cd dist
+sha256sum -c SHA256SUMS
+tar -xzf sable-0.8.1-linux-x64.tar.gz
+bash sable-0.8.1/packaging/install.sh install
+```
+
+`~/.local/bin/sable` が入ります。見つからないときは、`~/.local/bin` を `PATH` に加えてください。
+
+### 4. Windowsの基底イメージを作る（VMで実行する場合）
+
+```bash
+bash sable-0.8.1/packaging/install.sh windows
+```
+
+WindowsはMicrosoftから取得します。ライセンスへの同意は、途中の質問に利用者自身が答えてください。SABLEにWindowsのファイルは含みません。
+
+### 5. 確かめる
+
+```bash
+sable health                                            # 使えない機能があれば、理由が出る
+sable submit F00 --variant x64 --profile standard       # 付属の無害な検体をVMで動かす
+```
+
+更新、巻き戻し、削除、バックアップは [docs/install.md](docs/install.md) にあります。
+
+## 使い方
+
+### 画面を開く
+
+```bash
+sable serve
+```
+
+表示されたURLを同じPCのブラウザーで開きます。127.0.0.1でだけ待ち受けます。別のPCから見るときは、そのPCで次を実行したまま、同じURLを開きます。
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 利用者@解析用のPC
+```
+
+`sable serve --allow-url` で起動すると、URLから検体を取得できます。取得は解析用のPCから直接行うため、接続元のIPアドレスが相手に伝わります。
+
+### 投入した検体をVMで実行する
+
+機器の承認と、投入ごとの指定の両方が要ります。承認してよい機器の条件は [docs/isolation.md](docs/isolation.md) にあります。
+
+```bash
+sable execution allow --note "確認した内容"     # この機器で一度だけ。denyで取り消す
+sable submit-file sample.exe --execute
+sable submit-file sample.dll --execute --entry 関数名
+sable submit-file sample.ps1 --execute --arguments 'one "two words"' --seconds 30
+```
+
+### 結果を扱う
+
+```bash
+sable submit-file suspicious.zip --encrypted    # 静的解析だけ。パスワードは端末で尋ねる
+sable jobs
+sable report JOB_ID --format html --output report.html
+sable report JOB_ID --format stix --output report.stix.json
+sable summary JOB_ID
+sable compare JOB_A JOB_B
+sable similar JOB_A JOB_B JOB_C
+```
+
+## 主な限界
+
+- C2の本物の応答は返りません。命令を待つ動きや、次の段階をダウンロードして実行する動きは、その手前までしか見えません。
+- PocketNTはWindowsのすべてを再現するものではありません。動かない検体や、本物のWindowsと違う動きをする検体があります。
+- サンドボックスを見破る検体への対策はしていません。
+- Win32 APIの呼出しは記録しません。記録するのは主要なNTシステムコールです。
+- 記録はVMの中で作るので、VMを乗っ取った検体は偽造できます。
+- 保存の上限に達すると、状態が「一部のみ」になります。PowerShellの検体で起きやすくなります。
+
+試験の結果と未検証の項目は [docs/status.md](docs/status.md) にあります。
+
+## 仕様に対する進捗
+
+[開発仕様書](spec.md)と比べた、0.8.1時点の状態です。仕様の機能24件のうち、対象外の1件を除く23件では、実装済みが12件、一部だけが10件、未対応が1件です。「済」は無害な検体と合成データの試験に合格したという意味で、本物のマルウェアでの効果を示すものではありません。
+
+### 開発フェーズ
+
+| フェーズ | 内容 | 状態 |
+|---|---|---|
+| P0 | VMの隔離、実行と破棄 | 完了 |
+| P1 | 静的解析 | 完了 |
+| P2 | 挙動の観測 | 完了 |
+| P3 | 設定の抽出、通信の解析、シグネチャ | 完了 |
+| P4 | メモリの観測 | 完了 |
+| P5 | デバッガ観測 | 必須7件中6件。残りはmacOS ARM64の実機が要る |
+| P6 | Web UI、配布、各OSでの確認 | 必須9件中8件。macOSとLinuxのARM64が残る |
+| P7 | 外部連携、MCP | 完了（模擬サーバーでの確認） |
+| P8 | 要約、任意のLLM | 完了（模擬LLMでの確認） |
+| P9 | 類似度、比較の研究項目 | 完了（架空のデータでの確認） |
+
+「完了」は、仕様に対応する必須の試験にすべて合格したことを示します。仕様がMVPの条件とするmacOS ARM64に未対応なので、MVPの条件はまだ満たしていません。
+
+### 機能
+
+| ID | 機能 | 状態 | 補足 |
+|---|---|---|---|
+| A01 | PEの構造、セクション、インポート、リソース、ハッシュ | 一部 | 署名は有無だけを示し、検証しない |
+| A02 | エントロピー、難読化された文字列 | 済 | FLOSSを使用 |
+| A03 | YARA | 済 | CAPEのルールを含む |
+| A04 | 機能の分類、ATT&CKの候補 | 済 | capaを使用 |
+| A05 | アーカイブと文書の検査 | 一部 | ZIPだけ。OfficeやPDFの中身は調べない |
+| A06 | プロセス、スレッド、ファイル、レジストリ、IPCの観測 | 一部 | IPCは未対応。スレッドは、ほかのプロセスへの操作だけ |
+| A07 | NTシステムコールの引数と戻り値 | 一部 | 主要な約30種類だけ |
+| A08 | Win32 APIの追跡 | 未対応 | レポートでも `unsupported` と示す |
+| A09 | プロセスツリー、時系列、終了状態 | 済 | |
+| A10 | 通信の記録とPCAP | 済 | |
+| A11 | DNS、HTTP、TLS、Suricata、通信のIOC | 済 | Suricataは入っている場合だけ |
+| A12 | マルウェアの設定の抽出 | 一部 | CAPE-parsers（54ファミリー）だけ。MWCPなど、ほかのパーサーは未導入 |
+| A13 | 取り出したデータとファイルの再解析 | 済 | 静的解析だけ。再実行はしない |
+| A14 | プロセスのメモリの限定的な取得 | 済 | |
+| A15 | メモリからのPEとインポート情報の復元 | 一部 | PEの組み直しだけ。インポート情報は復元しない |
+| A16 | パッカーの解析とアンパック | 一部 | 展開後の内容を受動的に保存するだけ。実際のパッカーでは未検証 |
+| A17 | デバッガ観測、命令トレース | 一部 | 登録した無害な検体だけ。命令トレースはない |
+| A18 | 挙動シグネチャ、ATT&CKとの対応 | 一部 | 自作の14件。CAPEのシグネチャは動かない |
+| A19 | スクリーンショット、操作画面 | 済 | 画面のコマ送り。人が操作する画面は作らない方針 |
+| A20 | JSON、HTML、検索、比較、根拠の表示 | 済 | |
+| A21 | STIX、OpenCTI、MISP、Slack | 一部 | Slackは未対応。OpenCTIとMISPは模擬サーバーでだけ確認 |
+| A22 | REST API、MCP | 済 | MCPは読み取り専用 |
+| A23 | LLMによるレポートの補助 | 済 | 既定で無効。実際のLLMの文の質は未評価 |
+| A24 | Windows全体のメモリ、カーネルドライバー | 対象外 | 仕様で対象外 |
+
+### 仕様の範囲を超えて加えたもの
+
+- 投入した検体のVMでの実行（機器の承認と、投入ごとの指定が必要）
+- スクリプトの実行と、展開後の内容の記録
+- 通信相手の模擬。TCPの全ポートで応答し、HTTPSの中身も記録する
+
+### 残っている主な作業
+
+- 本物の検体を動かす前の、隔離の第三者による審査と運用の承認
+- macOS ARM64とLinux ARM64のランナー
+- Win32 APIの追跡、CAPEのシグネチャとの互換、インポート情報の復元
+- 実物のOpenCTI、MISPとの接続の確認
+
+## 文書
+
+| 文書 | 内容 |
+|---|---|
+| [install.md](docs/install.md) | 導入、更新、巻き戻し、削除、バックアップ |
+| [linux-runner.md](docs/linux-runner.md) | 観測の範囲、模擬サーバー、リポジトリから直接使う手順 |
+| [isolation.md](docs/isolation.md) | 隔離の設計、残っている危険、実行の承認 |
+| [config-extraction.md](docs/config-extraction.md) | ファミリーの判定と設定の抽出 |
+| [summary.md](docs/summary.md) | 要約と、任意のLLM |
+| [integrations.md](docs/integrations.md) | OpenCTI、MISP、MCPとの連携 |
+| [status.md](docs/status.md) | 進み具合、試験の結果、未検証の項目 |
 
 ## 開発（Docker）
 
@@ -32,28 +279,10 @@ bash dev-test.sh
 python tests/gate.py P1
 ```
 
-## リポジトリから使う（Linux）
-
-```bash
-pip install '.[web,capa,floss,cape]'
-python fixtures/build.py
-sable health
-sable submit F01 --variant x64
-sable submit-file suspicious.zip --encrypted   # --execute を付けなければ静的解析だけ
-sable report JOB_ID --format html --output report.html
-sable compare JOB_A JOB_B
-sable similar JOB_A JOB_B JOB_C
-sable summary JOB_ID
-sable report JOB_ID --format stix --output report.stix.json
-sable serve
-```
-
-capaのルールとCAPEのYARAルールは、場所を `SABLE_CAPA_RULES` と `SABLE_CAPE_RULES` で渡します（配布用アーカイブから導入した場合は設定済み）。ファミリーの判定と設定の抽出については [docs/config-extraction.md](docs/config-extraction.md) を見てください。リポジトリ外から実行するときは `SABLE_FIXTURES` も指定します。動的解析の準備は [docs/linux-runner.md](docs/linux-runner.md) を見てください。
-
 ## ライセンス
 
 Copyright (C) 2027 SABLE contributors
 
-SABLEは [GNU General Public License version 3](LICENSE)（GPL-3.0-only）で提供します。無保証です。`runtime/patch` はPocketNT 0.6.1（GPL-3.0）への変更で、[名称とアイコンの追加条項](runtime/patch/ADDITIONAL-TERMS.md) も適用されます。Windows、およびSABLEで解析するプログラムには、それぞれの条件が適用されます。第三者の成果物は [licenses/THIRD_PARTY.md](licenses/THIRD_PARTY.md) にあります。
+SABLEは [GNU General Public License version 3](LICENSE)（GPL-3.0-only）で提供します。無保証です。VM内の実行部品 `sable-runtime` は、PocketNT 0.6.1（GPL-3.0）に観測機能を加えた派生物です。`runtime/patch` がその変更で、[名称とアイコンの追加条項](runtime/patch/ADDITIONAL-TERMS.md) も適用されます。Windows、およびSABLEで解析するプログラムには、それぞれの条件が適用されます。第三者の成果物は [licenses/THIRD_PARTY.md](licenses/THIRD_PARTY.md) にあります。
 
 SABLEはPocketNT、CAPE Sandbox、Microsoftの公認や支援を受けたものではありません。
